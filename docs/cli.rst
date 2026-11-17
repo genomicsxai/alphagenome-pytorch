@@ -787,6 +787,8 @@ Flag                       Meaning
 ``--host HOST``            Bind host (default: ``127.0.0.1``).
 ``--grpc-port N``          gRPC port (default: ``50051``).
 ``--disable-grpc``         Disable gRPC serving.
+``--grpc-tls-cert PEM``    Certificate chain. With ``--grpc-tls-key``, gRPC serves TLS.
+``--grpc-tls-key PEM``     Private key for ``--grpc-tls-cert``.
 ``--rest-port N``          Enable REST serving on this port.
 ``--device STR``           Torch device (default: ``cpu``).
 ========================== ==========================================================

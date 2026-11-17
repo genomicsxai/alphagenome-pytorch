@@ -500,12 +500,16 @@ def serve_grpc(
     bytes_per_chunk: int = 0,
     compression_type: tensor_pb2.CompressionType = tensor_pb2.COMPRESSION_TYPE_NONE,
     wait: bool = True,
+    tls: tuple[bytes, bytes] | None = None,
 ) -> grpc.Server:
     """Start a local gRPC server that implements ``DnaModelService``.
 
     ``target`` may be a :class:`LocalDnaModelAdapter` (singleton mode) or a
     :class:`ServedModelRouter` (catalog mode). Catalog mode requires every
     request to pass ``alphagenome-model-id`` metadata.
+
+    ``tls`` is ``(private_key, certificate_chain)`` as PEM bytes. With it, the
+    port serves TLS; without it, the port serves plaintext.
     """
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=max_workers),
@@ -524,13 +528,20 @@ def serve_grpc(
     )
 
     bind_address = f'{host}:{port}'
-    bound_port = server.add_insecure_port(bind_address)
+    if tls is None:
+        bound_port = server.add_insecure_port(bind_address)
+    else:
+        credentials = grpc.ssl_server_credentials([tls])
+        bound_port = server.add_secure_port(bind_address, credentials)
     if bound_port == 0:
         raise RuntimeError(
             f'Failed to bind gRPC server to {bind_address}; the port may already be in use.'
         )
     server.start()
-    LOGGER.info('Local gRPC serving started at %s:%d', host, bound_port)
+    LOGGER.info(
+        'Local gRPC serving started at %s:%d (%s)',
+        host, bound_port, 'TLS' if tls else 'plaintext',
+    )
 
     if wait:
         server.wait_for_termination()

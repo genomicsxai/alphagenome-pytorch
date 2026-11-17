@@ -78,3 +78,53 @@ Use ``DnaClient`` with an insecure channel to your local tunnel:
    For local serving, instantiate ``dna_client.DnaClient`` directly with your
    channel, as shown above.
    ``dna_client.create(...)`` is intended for the hosted Google endpoint.
+
+TLS
+---
+
+By default the gRPC port serves plaintext. Use plaintext only on a trusted
+network or through an SSH tunnel. To serve TLS, give a PEM certificate chain
+and its private key:
+
+.. code-block:: bash
+
+   agt serve \
+     --weights /ABS/PATH/model.pth \
+     --fasta /ABS/PATH/hg38.fa \
+     --host 0.0.0.0 \
+     --grpc-port 50051 \
+     --grpc-tls-cert /ABS/PATH/server.crt \
+     --grpc-tls-key /ABS/PATH/server.key
+
+Give both flags or neither. The key must not be encrypted. ``agt serve``
+checks the pair before it loads the model. TLS applies only to the gRPC
+port. The REST port stays plaintext.
+
+The certificate must name the host that clients connect to. To connect by
+IP address, the certificate needs that IP address in its subject
+alternative names. For a test, you can make a self-signed certificate:
+
+.. code-block:: bash
+
+   openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+     -keyout server.key -out server.crt -subj /CN=your_host \
+     -addext "subjectAltName=DNS:your_host"
+
+Clients that do not already trust the issuer must load the certificate:
+
+.. code-block:: python
+
+   import grpc
+   from alphagenome.models import dna_client
+
+   with open("server.crt", "rb") as f:
+       credentials = grpc.ssl_channel_credentials(root_certificates=f.read())
+   channel = grpc.secure_channel(
+       "your_host:50051",
+       credentials,
+       options=[
+           ("grpc.max_send_message_length", -1),
+           ("grpc.max_receive_message_length", -1),
+       ],
+   )
+   client = dna_client.DnaClient(channel=channel)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 from alphagenome_pytorch.cli._deps import require_extra
 
@@ -54,6 +55,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
 
     p.add_argument("--grpc-port", type=int, default=50051,
                    help="gRPC server port.")
+    p.add_argument("--grpc-tls-cert", type=Path, default=None, metavar="PEM",
+                   help="PEM certificate chain. With --grpc-tls-key, the gRPC "
+                        "port serves TLS instead of plaintext.")
+    p.add_argument("--grpc-tls-key", type=Path, default=None, metavar="PEM",
+                   help="PEM private key for --grpc-tls-cert.")
     p.add_argument("--disable-grpc", action="store_true",
                    help="Disable gRPC server.")
 

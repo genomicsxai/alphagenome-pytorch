@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import ssl
 import time
 from pathlib import Path
 
@@ -480,6 +481,42 @@ def _build_catalog_router(args: argparse.Namespace):
     )
 
 
+def _read_grpc_tls(args: argparse.Namespace) -> tuple[bytes, bytes] | None:
+    """Read and check ``--grpc-tls-key`` and ``--grpc-tls-cert``.
+
+    Returns ``(private_key, certificate_chain)`` as PEM bytes, the order that
+    :func:`grpc.ssl_server_credentials` expects, or ``None`` without TLS.
+    Runs before the model loads, so a bad pair fails fast with a clear message.
+    """
+    cert = getattr(args, "grpc_tls_cert", None)
+    key = getattr(args, "grpc_tls_key", None)
+    if cert is None and key is None:
+        return None
+    if cert is None or key is None:
+        raise SystemExit(
+            "agt serve: give --grpc-tls-cert and --grpc-tls-key together."
+        )
+    if args.disable_grpc:
+        raise SystemExit(
+            "agt serve: --grpc-tls-cert and --grpc-tls-key need the gRPC "
+            "listener; remove --disable-grpc."
+        )
+    try:
+        # Read first: the OSError then names the missing file.
+        pem = Path(key).read_bytes(), Path(cert).read_bytes()
+        # gRPC cannot decrypt a key. An empty password makes an encrypted
+        # key fail here instead of opening an interactive prompt.
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            cert, key, password=b"",
+        )
+    except (OSError, ssl.SSLError) as exc:
+        raise SystemExit(
+            "agt serve: cannot use the gRPC TLS certificate and key "
+            f"(the key must not be encrypted): {exc}"
+        ) from None
+    return pem
+
+
 def run(args: argparse.Namespace) -> int:
     """Start the serving process based on parsed *args*."""
     logging.basicConfig(
@@ -493,6 +530,8 @@ def run(args: argparse.Namespace) -> int:
             "agt serve: --adapter-catalog and --checkpoint are mutually exclusive."
         )
 
+    tls = _read_grpc_tls(args)
+
     if catalog_path:
         target = _build_catalog_router(args)
         LOGGER.info("Catalog mode: serving %d models", len(target.model_ids))
@@ -501,7 +540,9 @@ def run(args: argparse.Namespace) -> int:
 
     grpc_server = None
     if not args.disable_grpc:
-        grpc_server = serve_grpc(target, host=args.host, port=args.grpc_port, wait=False)
+        grpc_server = serve_grpc(
+            target, host=args.host, port=args.grpc_port, wait=False, tls=tls,
+        )
         LOGGER.info('gRPC ready at %s:%d', args.host, args.grpc_port)
 
     rest_server = None

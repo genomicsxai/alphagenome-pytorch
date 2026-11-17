@@ -267,3 +267,33 @@ class FakeRuntime:
             if key.value == output_name:
                 return value
         return []
+
+
+def self_signed_pem(directory):
+    """Write a throwaway self-signed certificate for ``localhost``/127.0.0.1.
+
+    Returns ``(cert_path, key_path)``. Calls the ``openssl`` binary, so the
+    caller should skip when it is missing.
+    """
+    import pathlib
+    import shutil
+    import subprocess
+
+    import pytest
+
+    if shutil.which('openssl') is None:
+        pytest.skip('openssl binary not available')
+    directory = pathlib.Path(directory)
+    cert, key = directory / 'server.crt', directory / 'server.key'
+    subprocess.run(
+        [
+            'openssl', 'req', '-x509', '-newkey', 'ec',
+            '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+            '-keyout', str(key), '-out', str(cert), '-days', '1',
+            '-subj', '/CN=localhost',
+            '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return cert, key

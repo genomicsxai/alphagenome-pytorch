@@ -24,8 +24,10 @@ import pytest
 import torch
 
 from alphagenome_pytorch.extensions.serving.adapter import LocalDnaModelAdapter
-from alphagenome_pytorch.extensions.serving.cli import _build_adapter
+from alphagenome_pytorch.extensions.serving.cli import _build_adapter, run
 from alphagenome_pytorch.extensions.serving.scorer import VariantScorer
+
+from .serving_fakes import self_signed_pem
 
 
 def _checkpoint_args(**overrides):
@@ -247,3 +249,64 @@ def test_catalog_base_loader_accepts_safetensors(tmp_path):
 
     for key, expected in source.state_dict().items():
         assert torch.equal(target.state_dict()[key], expected)
+
+
+def _tls_args(tmp_path):
+    cert, key = self_signed_pem(tmp_path)
+    return _weights_args(
+        grpc_tls_cert=cert, grpc_tls_key=key, disable_grpc=False,
+        rest_port=None, host='127.0.0.1', grpc_port=0,
+    ), cert, key
+
+
+@pytest.mark.parametrize(
+    ('change', 'message'),
+    [
+        ({'grpc_tls_key': None}, 'together'),
+        ({'grpc_tls_cert': None}, 'together'),
+        ({'disable_grpc': True}, '--disable-grpc'),
+        ({'grpc_tls_key': 'missing.key'}, 'missing.key'),
+        ('swap', 'cannot use'),
+        ('encrypt', 'must not be encrypted'),
+    ],
+)
+def test_tls_argument_errors_exit_before_model_load(tmp_path, change, message):
+    """Bad TLS flags stop ``agt serve`` before it builds the model."""
+    args, cert, key = _tls_args(tmp_path)
+    if change == 'swap':
+        args.grpc_tls_cert, args.grpc_tls_key = key, cert
+    elif change == 'encrypt':
+        import subprocess
+
+        encrypted = tmp_path / 'encrypted.key'
+        subprocess.run(
+            ['openssl', 'pkey', '-in', str(key), '-out', str(encrypted),
+             '-aes256', '-passout', 'pass:secret'],
+            check=True, capture_output=True,
+        )
+        args.grpc_tls_key = encrypted
+    else:
+        for name, value in change.items():
+            setattr(args, name, tmp_path / value if isinstance(value, str) else value)
+    with patch(
+        'alphagenome_pytorch.extensions.serving.cli._build_adapter',
+        side_effect=AssertionError('model built'),
+    ):
+        with pytest.raises(SystemExit, match=message):
+            run(args)
+
+
+def test_tls_credentials_reach_serve_grpc(tmp_path):
+    """A valid pair reaches ``serve_grpc`` as (private key, certificate) bytes."""
+    args, cert, key = _tls_args(tmp_path)
+    with patch(
+        'alphagenome_pytorch.extensions.serving.cli._build_adapter',
+        return_value=object(),
+    ), patch(
+        'alphagenome_pytorch.extensions.serving.cli.serve_grpc',
+    ) as serve_grpc, patch(
+        'alphagenome_pytorch.extensions.serving.cli.time',
+    ) as fake_time:
+        fake_time.sleep.side_effect = KeyboardInterrupt
+        assert run(args) == 0
+    assert serve_grpc.call_args.kwargs['tls'] == (key.read_bytes(), cert.read_bytes())
