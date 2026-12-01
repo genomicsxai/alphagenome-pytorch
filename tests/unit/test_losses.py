@@ -345,7 +345,7 @@ class TestCrossEntropyLoss:
 
 @pytest.mark.unit
 class TestCrossEntropyLossSmoothingFix:
-    """Tests for cross_entropy_loss post-smoothing (B3.4 / upstream de264f5).
+    """Tests for cross_entropy_loss post-smoothing (as JAX alphagenome_research).
 
     Golden values produced by running the upstream JAX
     `cross_entropy_loss` on the same inputs
@@ -396,7 +396,7 @@ class TestCrossEntropyLossSmoothingFix:
 
         With y_true = y_pred = 0 and eps = 1e-7, after smoothing the per-axis
         distribution is uniform over the axis size (here 3), so the loss is
-        log(3) ≈ 1.0986123. Crucially, no inf from log(0).
+        log(3) ≈ 1.0986123, as in JAX. No inf from log(0).
         """
         y = torch.zeros((1, 2, 3))
         mask = torch.ones((1, 2, 3), dtype=torch.bool)
@@ -601,3 +601,21 @@ class TestGoldenValues:
         assert torch.isclose(result['loss'], torch.tensor(26.4599399567), atol=1e-4)
         assert torch.isclose(result['loss_total'], torch.tensor(17.7364959717), atol=1e-4)
         assert torch.isclose(result['loss_positional'], torch.tensor(8.7234439850), atol=1e-4)
+
+
+def test_cross_entropy_loss_matches_alphagenome_research():
+    """Exact against the JAX reference on random masked counts."""
+    jax_losses = pytest.importorskip("alphagenome_research.model.losses")
+    jnp = pytest.importorskip("jax.numpy")
+    rng = torch.Generator().manual_seed(0)
+    y_true = torch.poisson(torch.full((2, 5, 7), 2.0), generator=rng)
+    y_pred = torch.rand((2, 5, 7), generator=rng) * 3
+    mask = torch.rand((2, 5, 7), generator=rng) > 0.3
+    mask[0, 1] = False                      # one fully-masked row
+    for axis in (1, 2):
+        ours = losses.cross_entropy_loss(y_true=y_true, y_pred=y_pred, mask=mask, axis=axis)
+        ref = jax_losses.cross_entropy_loss(
+            y_true=jnp.asarray(y_true.numpy()), y_pred=jnp.asarray(y_pred.numpy()),
+            mask=jnp.asarray(mask.numpy()), axis=axis,
+        )
+        assert abs(float(ours) - float(ref)) < 1e-5, (axis, float(ours), float(ref))

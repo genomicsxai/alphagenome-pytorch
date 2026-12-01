@@ -248,7 +248,7 @@ class Locon(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Original output (frozen)
         original_output = self.original_layer(x)
-        
+
         # Locon output
         locon_input = _apply_conv_padding(
             x,
@@ -258,9 +258,8 @@ class Locon(nn.Module):
             dilation=self.dilation,
         )
         lora_output = self.locon_up(self.locon_down(locon_input)) * self.scale
-        
-        return original_output + lora_output
 
+        return original_output + lora_output
 
 class IA3(nn.Module):
     """IA3 adapter for Linear layers - scales output.

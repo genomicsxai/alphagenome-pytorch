@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import Dataset
 
@@ -382,6 +383,99 @@ def _load_intervals_from_bed(
     return intervals, chromosomes
 
 
+# =============================================================================
+# Training augmentation helpers
+# =============================================================================
+
+
+def resolve_rc_strand_pairs(
+    n_tracks: int,
+    strands: "str | None" = None,
+    strand_pairs: "list[tuple[int, int]] | None" = None,
+    modality: str = "",
+) -> "list[tuple[int, int]] | None":
+    """Return the ``(plus_idx, minus_idx)`` track pairs to swap under reverse-complement.
+
+    Under RC a ``+`` strand track must take its ``-`` partner's signal, so every
+    stranded track needs a partner. The pairs come from, in order of precedence:
+
+    1. ``strand_pairs``: the explicit ``--strand-pairs`` / config ``strand_pairs``.
+    2. ``strands``: the per-track ``+``/``-``/``.`` string (``--track-strands`` or
+       ``modalities.<head>.strand``). The i-th ``+`` track pairs with the i-th ``-``
+       track in column order, the same convention as
+       :func:`alphagenome_pytorch.aggregation.collapse_strand_pairs`.
+
+    Tracks in no pair are treated as unstranded and are only reversed.
+
+    Raises:
+        ValueError: if a stranded track would be left without a partner, the
+            ``+``/``-`` counts differ (so no pairing can be derived), or an explicit
+            pair does not join one ``+`` track to one ``-`` track. Silently reversing
+            a stranded track without the swap trains on the wrong strand.
+    """
+    where = f" for '{modality}'" if modality else ""
+    if strands is not None and len(strands) != n_tracks:
+        raise ValueError(
+            f"strand string{where} has {len(strands)} entries but there are {n_tracks} tracks"
+        )
+    stranded = [i for i, s in enumerate(strands or "") if s in "+-"]
+
+    if strand_pairs:
+        pairs = [(int(p), int(m)) for p, m in strand_pairs]
+        flat = [i for pair in pairs for i in pair]
+        if any(not 0 <= i < n_tracks for i in flat) or len(set(flat)) != len(flat):
+            raise ValueError(
+                f"strand_pairs{where} must use distinct track indices in [0, {n_tracks}); "
+                f"got {pairs}"
+            )
+        if strands is not None:
+            for p, m in pairs:
+                if {strands[p], strands[m]} != {"+", "-"}:
+                    raise ValueError(
+                        f"strand pair ({p}, {m}){where} joins tracks with strands "
+                        f"'{strands[p]}' and '{strands[m]}'; each pair must be one '+' "
+                        "and one '-' track"
+                    )
+            unpaired = sorted(set(stranded) - set(flat))
+            if unpaired:
+                raise ValueError(
+                    f"stranded tracks {unpaired}{where} are not in any strand pair, so "
+                    "reverse-complement augmentation would reverse them without swapping "
+                    "strands. Add them to --strand-pairs or drop --augment-rc."
+                )
+        return pairs
+
+    if not stranded:
+        return None
+    plus = [i for i, s in enumerate(strands) if s == "+"]
+    minus = [i for i, s in enumerate(strands) if s == "-"]
+    if len(plus) != len(minus):
+        raise ValueError(
+            f"cannot derive reverse-complement strand pairs{where} from strands "
+            f"'{strands}': {len(plus)} '+' vs {len(minus)} '-' tracks. Pass "
+            "--strand-pairs explicitly or drop --augment-rc."
+        )
+    return list(zip(plus, minus))
+
+
+def _process_aug_rng(owner: Any) -> np.random.Generator:
+    """Return ``owner``'s augmentation RNG, (re)built once per process.
+
+    Seeded from ``torch.initial_seed()``, which DataLoader sets to
+    ``base_seed + worker_id`` in each worker and ``--seed`` (plus the rank offset)
+    controls in the main process. So workers and ranks draw different streams
+    and a seeded run is reproducible. Keyed on the PID so an RNG created before
+    a fork is not shared by every worker.
+    """
+    import os
+
+    pid = os.getpid()
+    if getattr(owner, "_aug_rng", None) is None or getattr(owner, "_aug_rng_pid", None) != pid:
+        owner._aug_rng = np.random.default_rng(torch.initial_seed())
+        owner._aug_rng_pid = pid
+    return owner._aug_rng
+
+
 class GenomicDataset(Dataset):
     """Dataset for genomic fine-tuning (ATAC, RNA-seq, etc).
 
@@ -415,6 +509,20 @@ class GenomicDataset(Dataset):
         use_mmap: If True, treat bigwig_files as paths to mmap directories
             created by ``convert_bigwig_to_mmap()``. Provides fastest reads
             with minimal memory overhead.
+        augment_rc: Training only. Reverse-complement each sample with
+            probability 0.5. The sequence is reverse-complemented, targets are
+            reversed along length and ``strand_pairs`` channels are swapped.
+        augment_shift_bp: Training only. Shift each window by a uniform
+            random offset in ``[-augment_shift_bp, augment_shift_bp]``, clamped
+            to the chromosome. 0 disables.
+        strand_pairs: ``(plus_idx, minus_idx)`` track pairs swapped under RC
+            (see :func:`resolve_rc_strand_pairs`). Tracks in no pair are
+            treated as unstranded and only reversed.
+
+    Augmentation is drawn once per sample by :meth:`sample_augmentation` and
+    applied by :meth:`get`. Wrap datasets in :class:`MultimodalDataset` to share
+    one draw across modalities; indexing a GenomicDataset directly draws its
+    own.
 
     Example:
         >>> from alphagenome_pytorch.extensions.finetuning.datasets import (
@@ -461,6 +569,9 @@ class GenomicDataset(Dataset):
         use_mmap: bool = False,
         gene_mask_extractor: "Any | None" = None,
         g_max: int | None = None,
+        augment_rc: bool = False,
+        augment_shift_bp: int = 0,
+        strand_pairs: "list[tuple[int, int]] | None" = None,
     ):
         _ensure_genomic_deps()
 
@@ -470,6 +581,21 @@ class GenomicDataset(Dataset):
         self.cache_signals = cache_signals
         self.max_io_workers = max_io_workers
         self.use_mmap = use_mmap
+        # Training-time augmentation (leave off for val/test). Under RC a '+' track takes its '-'
+        # partner's channel; `strand_pairs` lists those partners (resolve_rc_strand_pairs derives
+        # them from --strand-pairs or the per-track strands). Tracks in no pair are reversed only.
+        self.augment_rc = bool(augment_rc)
+        self.augment_shift_bp = max(0, int(augment_shift_bp))
+        self._aug_rng = None
+        self._aug_rng_pid = None
+        # RC channel permutation over the track axis: identity, then swap each strand pair.
+        self._rc_perm = None
+        if strand_pairs:
+            pairs = resolve_rc_strand_pairs(len(bigwig_files), strand_pairs=strand_pairs)
+            perm = list(range(len(bigwig_files)))
+            for plus_idx, minus_idx in pairs:
+                perm[plus_idx], perm[minus_idx] = minus_idx, plus_idx
+            self._rc_perm = np.asarray(perm, dtype=np.int64)
 
         # Optional gene-mask plumbing for the gene LFC training loss.
         # When `gene_mask_extractor` is set, __getitem__ returns a 3-tuple
@@ -707,10 +833,57 @@ class GenomicDataset(Dataset):
     def __len__(self) -> int:
         return len(self._positions_list)
 
+    @property
+    def augments(self) -> bool:
+        """True when this dataset applies training augmentation."""
+        return bool(self.augment_rc or self.augment_shift_bp)
+
+    def sample_augmentation(self, idx: int, rng: np.random.Generator) -> tuple[int, bool]:
+        """Draw one ``(shift, do_rc)`` augmentation for sample ``idx``.
+
+        The shift is uniform in ``[-augment_shift_bp, augment_shift_bp]``,
+        narrowed so the shifted window stays inside the chromosome. ``do_rc``
+        is True with probability 0.5 when ``augment_rc`` is on. Returns
+        ``(0, False)`` when augmentation is off.
+        """
+        shift = 0
+        if self.augment_shift_bp:
+            chrom, start, end = self._positions_list[idx]
+            lo = max(-self.augment_shift_bp, -start)
+            hi = min(self.augment_shift_bp, self._chrom_sizes[chrom] - end)
+            if hi >= lo:
+                shift = int(rng.integers(lo, hi + 1))
+        do_rc = self.augment_rc and bool(rng.random() < 0.5)
+        return shift, do_rc
+
     def __getitem__(
         self, idx: int
     ) -> "tuple[torch.Tensor, dict[int, torch.Tensor]] | tuple[torch.Tensor, dict[int, torch.Tensor], torch.Tensor]":
-        """Get a single sample.
+        """Get a single sample, drawing this dataset's own augmentation.
+
+        See :meth:`get` for the return value. :class:`MultimodalDataset` does not
+        call this; it draws once per sample and passes the draw to :meth:`get`.
+        """
+        shift, do_rc = 0, False
+        if self.augments:
+            shift, do_rc = self.sample_augmentation(idx, _process_aug_rng(self))
+        return self.get(idx, shift=shift, do_rc=do_rc)
+
+    def get(
+        self, idx: int, shift: int = 0, do_rc: bool = False
+    ) -> "tuple[torch.Tensor, dict[int, torch.Tensor]] | tuple[torch.Tensor, dict[int, torch.Tensor], torch.Tensor]":
+        """Read sample ``idx`` with a given augmentation applied (no randomness).
+
+        Sequence, targets and gene mask are read from the same window and
+        transformed together, so they stay aligned.
+
+        Args:
+            idx: Sample index.
+            shift: Genomic offset in bp added to the window start and end.
+            do_rc: Reverse-complement the sample: the sequence is
+                reverse-complemented, targets are reversed along length with
+                ``strand_pairs`` channels swapped, and the gene mask is reversed
+                with its plus/minus slots swapped.
 
         Returns:
             Tuple of (sequence, targets_dict) by default, or
@@ -725,6 +898,14 @@ class GenomicDataset(Dataset):
         """
         self._ensure_handles()
         chrom, start, end = self._positions_list[idx]
+        if shift:
+            start += int(shift)
+            end += int(shift)
+            if start < 0 or end > self._chrom_sizes[chrom]:
+                raise ValueError(
+                    f"shift {shift} moves window {idx} to {chrom}:{start}-{end}, outside the "
+                    f"chromosome (length {self._chrom_sizes[chrom]})"
+                )
 
         # Get one-hot sequence
         sequence = self._get_sequence(chrom, start, end)
@@ -759,6 +940,19 @@ class GenomicDataset(Dataset):
                 binned = raw_signals.reshape(output_len, res, self.n_tracks).sum(axis=1)
                 targets_dict[res] = torch.from_numpy(binned).float()
 
+        if do_rc:
+            # Reverse-complement. Sequence: one-hot is ACGT, so complementing == reversing the
+            # channel order; with length reversal that is seq[::-1, ::-1]. Targets: reverse along
+            # length for EVERY track (stranded or not), then swap strand-paired +/- channels so a
+            # '+' track takes its '-' partner under RC. Unstranded tracks have no pair -> reversed
+            # only. Shift (applied above) is track-type-agnostic: it slides seq + all targets together.
+            sequence = sequence[::-1, ::-1].copy()
+            for res in targets_dict:
+                t = torch.flip(targets_dict[res], dims=[0])
+                if self._rc_perm is not None:
+                    t = t[:, self._rc_perm]
+                targets_dict[res] = t
+
         seq_tensor = torch.from_numpy(sequence).float()
 
         if self.gene_mask_extractor is None:
@@ -776,6 +970,10 @@ class GenomicDataset(Dataset):
         padded = np.zeros((self.sequence_length, 2, self.g_max), dtype=bool)
         if num_genes > 0:
             padded[:, :, :num_genes] = gene_mask_np
+        if do_rc:
+            # Gene mask is (S, 2, g_max) with axis 1 = [plus_strand, minus_strand]; under RC reverse
+            # along the sequence axis and swap the two strand slots.
+            padded = padded[::-1, ::-1, :].copy()
         return (seq_tensor, targets_dict, torch.from_numpy(padded))
 
     def __del__(self) -> None:
@@ -993,6 +1191,24 @@ class MultimodalDataset(Dataset):
         # Use first dataset for sequence access
         self._primary_dataset = next(iter(datasets.values()))
 
+        # One augmentation draw per sample is shared by every modality, so all
+        # modalities must agree on what may be drawn.
+        aug_configs = {
+            name: (ds.augment_rc, ds.augment_shift_bp) for name, ds in datasets.items()
+        }
+        if len(set(aug_configs.values())) > 1:
+            splice = [n for n, ds in datasets.items() if isinstance(ds, SplicingDataset)]
+            hint = (
+                f" Splice modalities ({', '.join(splice)}) do not support augmentation."
+                if splice else ""
+            )
+            raise ValueError(
+                "All datasets must share augment_rc / augment_shift_bp, since one "
+                f"augmentation draw is applied to every modality. Got: {aug_configs}.{hint}"
+            )
+        self._aug_rng = None
+        self._aug_rng_pid = None
+
     def __len__(self) -> int:
         return self._length
 
@@ -1007,25 +1223,28 @@ class MultimodalDataset(Dataset):
             tuple is extended to (sequence, modality_targets, gene_mask)
             using the gene_mask from the first such dataset (gene_mask is
             sample-level, not per-modality, so any one source suffices).
-        """
-        # Get sequence (and possibly gene_mask) from primary dataset.
-        primary_result = self._primary_dataset[idx]
-        if len(primary_result) == 3:
-            sequence, _, gene_mask = primary_result
-        else:
-            sequence, _ = primary_result
-            gene_mask = None
 
-        # Get targets from all datasets. If the primary didn't have a
-        # gene_mask but another dataset does, use the first one we find.
+        Augmentation (training only) is drawn once here and applied to every
+        modality, and each dataset is read exactly once, so the sequence,
+        every modality's targets and the gene mask come from the same window.
+        """
+        primary = self._primary_dataset
+        shift, do_rc = 0, False
+        if primary.augments:
+            shift, do_rc = primary.sample_augmentation(idx, _process_aug_rng(self))
+
+        # The sequence comes from the primary (first) dataset's read; the
+        # gene_mask from the first dataset that yields one.
+        sequence = None
+        gene_mask = None
         modality_targets: dict[str, dict[int, torch.Tensor]] = {}
         for modality, dataset in self.datasets.items():
-            result = dataset[idx]
+            result = dataset.get(idx, shift=shift, do_rc=do_rc)
+            if dataset is primary:
+                sequence = result[0]
+            modality_targets[modality] = result[1]
             if len(result) == 3 and gene_mask is None:
-                _, targets_dict, gene_mask = result
-            else:
-                targets_dict = result[1]
-            modality_targets[modality] = targets_dict
+                gene_mask = result[2]
 
         # Optional trailing extras, in a fixed order the collate can sniff by
         # type: gene_mask (Tensor) then coords (tuple). Both are optional.
@@ -1033,7 +1252,8 @@ class MultimodalDataset(Dataset):
         if gene_mask is not None:
             extras.append(gene_mask)
         if self.return_coords:
-            extras.append(self._primary_dataset._positions_list[idx])
+            chrom, start, end = primary._positions_list[idx]
+            extras.append((chrom, start + shift, end + shift))
 
         if extras:
             return (sequence, modality_targets, *extras)
@@ -1070,10 +1290,24 @@ def collate_multimodal(
     first_item = batch[0][1]
     for modality in first_item.keys():
         modality_targets[modality] = {}
-        for res in first_item[modality].keys():
-            modality_targets[modality][res] = torch.stack([
-                item[1][modality][res] for item in batch
-            ])
+        for key in first_item[modality].keys():
+            # Handle both integer keys (resolutions) and string keys (junction metadata)
+            if isinstance(key, int):
+                # Resolution-based targets: stack across batch
+                modality_targets[modality][key] = torch.stack([
+                    item[1][modality][key] for item in batch
+                ])
+            elif isinstance(key, str):
+                first_value = batch[0][1][modality][key]
+                if isinstance(first_value, list):
+                    # List values (e.g. all_junctions): collect per-batch-item lists
+                    modality_targets[modality][key] = [
+                        item[1][modality][key] for item in batch
+                    ]
+                else:
+                    modality_targets[modality][key] = torch.stack([
+                        item[1][modality][key] for item in batch
+                    ])
 
     # Collate optional trailing extras. Each item carries the same schema, so we
     # sniff types from the first item: a Tensor is the gene_mask, anything else
@@ -1091,7 +1325,312 @@ def collate_multimodal(
     return sequences, modality_targets
 
 
-# Backward-compatible aliases
+class SplicingDataset(Dataset):
+    """Dataset for fine-tuning on splicing data from SSU parquets and STAR junction files.
+
+    Combines three data sources to produce targets at 1 bp resolution:
+
+    1. **SSU files** (optional): per-sample splice site usage parquets from
+       ``compute_ssu.py``.  When provided, drive classification labels and usage
+       targets from SSU values.  When absent, classification is derived from
+       junction sites and usage is computed as SSU approximation on-the-fly.
+    2. **Junction files** (required): STAR SJ.out.tab files.  Always drive the
+       junction-matrix and junction-position targets; also drive classification
+       and usage when SSU files are not provided.
+    3. **GTF file** (optional): annotated splice sites added to the
+       classification labels only.
+
+    Returns ``(sequence, targets_dict)`` with string keys:
+
+    * ``"probs"`` (seq_len, 5) — 5-class one-hot per base:
+      Donor+, Acceptor+, Donor−, Acceptor−, None.
+    * ``"usage"`` (seq_len, 2*n_samples) — SSU values per sample
+      (from SSU parquets, or computed as SSU approx from junctions).
+      Two channels per sample (positive strand, negative strand).
+    * ``"junction_positions"`` (4, max_splice_sites) — 0-based relative
+      positions for [pos_donors, pos_acceptors, neg_donors, neg_acceptors].
+    * ``"junction_matrix"`` (max_splice_sites, max_splice_sites, 2*n_samples)
+      — donor×acceptor read-count matrix from junction files.
+
+    Args:
+        genome_fasta: Path to reference genome FASTA or a :class:`CachedGenome`.
+        bed_file: Path to BED file with intervals (chrom, start, end).
+        star_junction_files: List of paths to STAR SJ.out.tab files.
+        ssu_files: Optional list of SSU parquet paths (one per sample, same
+            order as ``star_junction_files``).  If ``None``, SSU approximation
+            is computed on-the-fly from junction data.
+        sequence_length: Desired sequence length; intervals are expanded /
+            truncated to this size from their centre.
+        min_unique_reads: Minimum uniquely-mapped reads for a junction to be
+            kept (default: 1).
+        filter_to_junctions: If True (default), discard intervals that contain
+            no complete splice junction across all provided junction files.
+        gtf_file: Optional GTF / parquet file; annotated splice sites are added
+            to the classification labels (``"probs"``).
+    """
+
+
+    def __init__(
+        self,
+        genome_fasta: "str | CachedGenome",
+        bed_file: str,
+        star_junction_files: list,
+        ssu_files: "list | None" = None,
+        sequence_length: int = 131_072,
+        min_unique_reads: int = 1,
+        filter_to_junctions: bool = True,
+        gtf_file: "str | None" = None,
+        max_splice_sites: int = 256,
+    ):
+        super().__init__()
+        _ensure_genomic_deps()
+
+        from alphagenome_pytorch.extensions.finetuning.star_junctions import (
+            read_star_junctions,
+            filter_intervals_with_junctions,
+            splice_sites_to_classification_array,
+            junctions_to_classification_array,
+            ssu_to_arrays_by_strand,
+            junctions_to_ssu_approx_arrays_by_strand,
+            junctions_to_junction_matrix,
+            normalize_junctions_per_sample,
+            gtf_splice_sites_to_junctions,
+            donor_acceptor_positions,
+            junctions_to_site_table,
+        )
+        self._donor_acceptor_positions = donor_acceptor_positions
+        self._filter_intervals_with_junctions = filter_intervals_with_junctions
+        self._splice_sites_to_classification_array = splice_sites_to_classification_array
+        self._junctions_to_classification_array = junctions_to_classification_array
+        self._ssu_to_arrays_by_strand = ssu_to_arrays_by_strand
+        self._junctions_to_ssu_approx_arrays_by_strand = junctions_to_ssu_approx_arrays_by_strand
+        self._junctions_to_junction_matrix = junctions_to_junction_matrix
+
+        self.star_junction_files = [str(p) for p in star_junction_files]
+        self.ssu_files = [str(p) for p in ssu_files] if ssu_files is not None else None
+        self.sequence_length = sequence_length
+        self.min_unique_reads = min_unique_reads
+        self.max_splice_sites = max_splice_sites
+
+        # Read intervals
+        intervals = pd.read_csv(
+            bed_file, sep="\t", header=None, usecols=[0, 1, 2],
+            names=["chrom", "start", "end"],
+        )
+
+        # Read and preprocess all junction files (for matrix/position targets)
+        self._all_juncs: list = []
+        for path in self.star_junction_files:
+            junc = read_star_junctions(path)
+            junc = junc.loc[junc["n_uniquely_mapped_reads"] >= min_unique_reads].copy()
+            junc = junc.loc[
+                junc["chrom"].str.contains("chr", na=False)
+                & junc["strand"].isin(["+", "-"])
+            ].drop_duplicates()
+            junc["exon_start"] = junc["intron_start"] - 1  # 1-based exon base left of intron
+            junc["exon_end"] = junc["intron_end"] + 1      # 1-based exon base right of intron
+            junc["count"] = junc["n_uniquely_mapped_reads"]
+            junc = normalize_junctions_per_sample(junc)
+            self._all_juncs.append(junc)
+
+        # Optional GTF annotation — stored in both formats for SSU and fallback paths
+        self._gtf_sites: "pd.DataFrame | None" = None   # [chrom, position, strand, role] for SSU path
+        self._gtf_juncs: "pd.DataFrame | None" = None   # junction pairs for fallback path
+        if gtf_file is not None:
+            gtf_juncs = gtf_splice_sites_to_junctions(gtf_file)
+            self._gtf_juncs = gtf_juncs
+            self._gtf_sites = junctions_to_site_table(gtf_juncs)
+
+        # Union of all junctions (for interval filtering)
+        if self._all_juncs:
+            union_juncs = pd.concat(
+                [j[["chrom", "exon_start", "exon_end", "strand"]] for j in self._all_juncs],
+                ignore_index=True,
+            ).drop_duplicates()
+        else:
+            union_juncs = pd.DataFrame(columns=["chrom", "exon_start", "exon_end", "strand"])
+
+        # Chromosome sizes, for the same bounds check GenomicDataset applies.
+        if isinstance(genome_fasta, CachedGenome):
+            chrom_sizes = dict(genome_fasta.chrom_sizes)
+        else:
+            import pyfaidx as _pyfaidx
+            _fa = _pyfaidx.Fasta(str(genome_fasta))
+            try:
+                chrom_sizes = {ref: len(_fa[ref]) for ref in _fa.keys()}
+            finally:
+                _fa.close()
+
+        # Expand / truncate intervals to sequence_length from centre; skip
+        # windows that would run off a chromosome (matches GenomicDataset, so
+        # multimodal datasets keep identical window lists).
+        positions = []
+        n_skipped = 0
+        for _, row in intervals.iterrows():
+            chrom, start, end = row["chrom"], int(row["start"]), int(row["end"])
+            if (end - start) != sequence_length:
+                center = (start + end) // 2
+                start = center - sequence_length // 2
+                end = center + sequence_length // 2
+            if chrom not in chrom_sizes or start < 0 or end > chrom_sizes[chrom]:
+                n_skipped += 1
+                continue
+            positions.append((chrom, start, end))
+        # Optionally keep only windows containing at least one complete junction.
+        # Applied to the expanded windows actually used for training.
+        if filter_to_junctions and positions and not union_juncs.empty:
+            windows = pd.DataFrame(positions, columns=["chrom", "start", "end"])
+            windows, _ = filter_intervals_with_junctions(windows, union_juncs)
+            positions = [
+                (str(c), int(a), int(b))
+                for c, a, b in windows[["chrom", "start", "end"]].itertuples(index=False)
+            ]
+        if n_skipped:
+            warnings.warn(
+                f"{n_skipped} intervals were skipped because they would exceed "
+                f"chromosome boundaries when expanded to sequence_length={sequence_length}."
+            )
+        self._positions_list = positions
+
+        # Genome access
+        if isinstance(genome_fasta, CachedGenome):
+            self._genome_cache = genome_fasta
+            self._fasta_path = genome_fasta.fasta_path
+        else:
+            self._genome_cache = None
+            self._fasta_path = str(genome_fasta)
+        self._fasta = None
+        self._worker_pid = None
+
+    def _ensure_handles(self) -> None:
+        import os
+        pid = os.getpid()
+        if self._worker_pid != pid:
+            self._worker_pid = pid
+            if self._genome_cache is None:
+                self._fasta = pyfaidx.Fasta(self._fasta_path)
+
+    def _get_sequence(self, chrom: str, start: int, end: int) -> np.ndarray:
+        if self._genome_cache is not None:
+            seq = self._genome_cache.fetch(chrom, max(0, start), end)
+            if start < 0:
+                pad = np.zeros((-start, 4), dtype=np.uint8)
+                seq = np.concatenate([pad, seq], axis=0)
+            return seq
+        from alphagenome_pytorch.utils.sequence import sequence_to_onehot
+        seq_str = str(self._fasta[chrom][max(0, start):end])
+        if start < 0:
+            seq_str = "N" * (-start) + seq_str
+        return sequence_to_onehot(seq_str)
+
+    def __len__(self) -> int:
+        return len(self._positions_list)
+
+    # MultimodalDataset augmentation interface (see GenomicDataset). Splice
+    # targets (site classes, usage, junction matrices) are not shifted or
+    # reverse-complemented yet, so splice datasets never augment; a run that
+    # mixes them with an augmenting modality is rejected by MultimodalDataset.
+    augment_rc = False
+    augment_shift_bp = 0
+
+    @property
+    def augments(self) -> bool:
+        return False
+
+    def get(self, idx: int, shift: int = 0, do_rc: bool = False):
+        if shift or do_rc:
+            raise NotImplementedError(
+                "SplicingDataset does not support shift/reverse-complement augmentation; "
+                "run splice modalities without --augment-rc / --augment-shift-bp."
+            )
+        return self[idx]
+
+    def __getitem__(self, idx: int):
+        self._ensure_handles()
+        chrom, start, end = self._positions_list[idx]
+        seq_len = end - start
+
+        sequence = torch.from_numpy(self._get_sequence(chrom, start, end)).float()
+
+        if self.ssu_files is not None:
+            # SSU path: classification from SSU sites + optional GTF; usage from SSU values
+            from alphagenome_pytorch.extensions.finetuning.star_junctions import read_ssu_parquet
+            ssu_dfs = [read_ssu_parquet(p, chrom, start, end) for p in self.ssu_files]
+
+            cls_sources = []
+            for _ssu_df in ssu_dfs:
+                if "ssu_spliser" not in _ssu_df.columns:
+                    raise ValueError("ssu_df is missing required column ssu_spliser")
+                cls_sources.append(_ssu_df[_ssu_df["ssu_spliser"].notna()])
+            if self._gtf_sites is not None:
+                cls_sources.append(self._gtf_sites)
+            cls_arr = self._splice_sites_to_classification_array(cls_sources, chrom, start, seq_len)
+
+            usage_tracks = []
+            alpha_tracks = []
+            for ssu_df in ssu_dfs:
+                pos_arr, neg_arr, pos_alpha, neg_alpha = self._ssu_to_arrays_by_strand(
+                    ssu_df, chrom, start, seq_len
+                )
+                usage_tracks.append(pos_arr)
+                usage_tracks.append(neg_arr)
+                alpha_tracks.append(pos_alpha)
+                alpha_tracks.append(neg_alpha)
+        else:
+            # Fallback: classification from junction sites + optional GTF; usage as SSU approx
+            cls_juncs = self._all_juncs + ([self._gtf_juncs] if self._gtf_juncs is not None else [])
+            cls_arr = self._junctions_to_classification_array(cls_juncs, chrom, start, seq_len)
+
+            usage_tracks = []
+            alpha_tracks = []
+            for junc_df in self._all_juncs:
+                pos_arr, neg_arr = self._junctions_to_ssu_approx_arrays_by_strand(junc_df, chrom, start, seq_len)
+                usage_tracks.append(pos_arr)
+                usage_tracks.append(neg_arr)
+                # No alpha available in the junction-only fallback path; -1 = background
+                alpha_tracks.append(np.full(seq_len, -1.0, dtype=np.float32))
+                alpha_tracks.append(np.full(seq_len, -1.0, dtype=np.float32))
+        usage_arr = np.stack(usage_tracks, axis=-1)  # (seq_len, 2*n_ssu_files)
+        usage_alpha_arr = np.stack(alpha_tracks, axis=-1)  # (seq_len, 2*n_ssu_files)
+
+        # Junction matrix targets (from STAR junction files)
+        junc_positions, junc_matrix = self._junctions_to_junction_matrix(
+            self._all_juncs,
+            max_splice_sites=self.max_splice_sites,
+            cls_arr=cls_arr,
+            chrom=chrom,
+            start=start,
+            seq_len=seq_len,
+        )
+
+        # Pre-filtered per-sample junctions for predicted-mode target building
+        end = start + seq_len
+        all_junctions = []
+        for junc_df in self._all_juncs:
+            mask = (
+                (junc_df["chrom"] == chrom)
+                & (junc_df["exon_start"] > start)
+                & (junc_df["exon_start"] <= end)
+                & (junc_df["exon_end"] > start)
+                & (junc_df["exon_end"] <= end)
+            )
+            local = junc_df.loc[mask].copy()
+            if not local.empty:
+                donor, acceptor = self._donor_acceptor_positions(local)
+                local["d_rel"] = donor - 1 - start
+                local["a_rel"] = acceptor - 1 - start
+            all_junctions.append(local)
+
+        targets_dict = {
+            "probs": torch.from_numpy(cls_arr).float(),
+            "usage": torch.from_numpy(usage_arr).float(),
+            "usage_alpha": torch.from_numpy(usage_alpha_arr).float(),
+            "junction_positions": torch.from_numpy(junc_positions),
+            "junction_matrix": torch.from_numpy(junc_matrix),
+            "all_junctions": all_junctions,
+        }
+        return sequence, targets_dict
+
 ATACDataset = GenomicDataset
 RNASeqDataset = GenomicDataset
 
@@ -1099,6 +1638,7 @@ RNASeqDataset = GenomicDataset
 __all__ = [
     "GenomicDataset",
     "MultimodalDataset",
+    "SplicingDataset",
     "collate_multimodal",
     "ATACDataset",
     "RNASeqDataset",
@@ -1108,5 +1648,6 @@ __all__ = [
     "convert_bigwig_to_mmap",
     "load_bigwigs_parallel",
     "compute_track_means",
+    "resolve_rc_strand_pairs",
     "DEFAULT_MAX_IO_WORKERS",
 ]

@@ -242,17 +242,17 @@ def cross_entropy_loss(
 ) -> Tensor:
     """Cross entropy loss on counts.
 
-    Mirrors upstream JAX `cross_entropy_loss` post-fix (see
-    google-deepmind/alphagenome_research@de264f5): adds eps smoothing to
-    targets and predictions, and skips fully-masked reduction axes so they
-    do not propagate NaNs from 0/0 normalization.
+    Mirrors JAX ``alphagenome_research.model.losses.cross_entropy_loss``: eps
+    is added to targets and predictions, both are normalized to ratios over
+    the masked axis, and fully-masked reduction axes are skipped so they do
+    not propagate NaNs from 0/0 normalization.
 
     Args:
         y_true: Target counts.
         y_pred: Predicted counts.
         mask: Boolean mask.
         axis: Axis for normalization.
-        eps: Small epsilon used both as smoothing and for numerical stability.
+        eps: Smoothing added to targets and predictions before normalizing.
 
     Returns:
         Scalar loss.
