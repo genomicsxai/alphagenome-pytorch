@@ -68,6 +68,9 @@ scoring = [
     "pyranges",
     "alphagenome>=0.7.0,<2",  # 2.x removed alphagenome.models.dna_output
 ]
+attribution = [
+    "tangermeme>=1.5.0",
+]
 serving = [
     "grpcio",
     "pandas",

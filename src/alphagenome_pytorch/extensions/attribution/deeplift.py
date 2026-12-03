@@ -6,10 +6,10 @@ from alphagenome_pytorch.layers import BilinearOp
 
 
 def prepare_model_for_deeplift(model: nn.Module) -> nn.Module:
-    """Replace local BilinearOp modules so tangermeme's bilinear rule applies.
+    """Swap local BilinearOp operations with tangermeme's so that tangermeme's rule can be applied.
 
-    Modifies and returns the same model, preserving each contraction equation
-    and module's training mode.
+    Modifies the model in place and returns it, preserving each module's einsum equation and
+    training mode.
     """
     from tangermeme.deep_lift_shap import BilinearOp as TangermemeBilinearOp
 

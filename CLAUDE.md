@@ -108,8 +108,13 @@ GenomeTracksHead for each assay type
 ### Custom Implementations
 - `Pool1d`: SAME padding matching TensorFlow/JAX behavior
 - `StandardizedConv1d`: Weight standardization with learned scaling
-- Custom GELU: `sigmoid(1.702 * x) * x` to match JAX
+- `QuickGELU`: `sigmoid(1.702 * x) * x` to match JAX
 - RoPE uses geometric frequency spacing
+
+### DeepLIFT Compatibility
+- Keep element-wise nonlinearities, `Pool1d`, and `LayerNorm` as distinct `nn.Module` instances (avoid `F.*` calls and do not reuse one instance across multiple forward calls) since DeepLIFT hooks cache `.input`/`.output` per module
+- Wrap bilinear contractions in `layers.BilinearOp` (swapped by `prepare_model_for_deeplift()` for `tangermeme`'s `BilinearOp`)
+- Keep `apply_rope(..., inplace=False)` in `MHABlock` because DeepLIFT backward hooks forbid in-place modification of hooked tensors
 
 ### Multi-organism Support
 - Separate embeddings/heads per organism (index 0=human, 1=mouse)
