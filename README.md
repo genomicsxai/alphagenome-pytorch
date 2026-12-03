@@ -28,6 +28,12 @@ For fine-tuning (incl. BigWig data loading):
 pip install alphagenome-pytorch[finetuning]  # adds pyBigWig, pyfaidx
 ```
 
+For DeepLIFT attribution:
+
+```bash
+pip install alphagenome-pytorch[attribution]  # adds tangermeme
+```
+
 ### Use with coding agents
 
 If you use a coding agent, [`docs/alphagenome-usage.md`](docs/alphagenome-usage.md) is an
@@ -212,6 +218,7 @@ or `alphagenome_pytorch.aggregation` for individual windows. See the
 - [TAL1 Mutation Example](examples/notebooks/TAL1_variant_effect_and_ISM.ipynb) - TAL1 variant effect and ISM (Figure 6 from AlphaGenome)
 - [Fine-tuning](examples/notebooks/finetune_linear_probe.ipynb) — ATAC-seq linear probing
 - [Fine-tuning](examples/notebooks/finetune_encoder_only.ipynb) — MPRA (encoder-only)
+- [DeepLIFT Attribution](examples/notebooks/deeplift.ipynb) — DeepLIFT/SHAP attribution with tangermeme
 
 ## Citation
 

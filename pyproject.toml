@@ -9,7 +9,7 @@ description = "PyTorch implementation of AlphaGenome"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "torch>=2.0.0",
+    "torch>=2.4.0",
     "numpy",
     "safetensors"
 ]
@@ -67,6 +67,9 @@ scoring = [
     "tqdm",
     "pyranges",
     "alphagenome>=0.7.0,<2",  # 2.x removed alphagenome.models.dna_output
+]
+attribution = [
+    "tangermeme>=1.5.0",
 ]
 serving = [
     "grpcio",

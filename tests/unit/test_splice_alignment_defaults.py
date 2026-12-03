@@ -118,16 +118,18 @@ def test_call_splice_head_masks_padded_junction_pairs():
 
 def test_junction_einsum_is_bf16_inputs_fp32_output():
     from alphagenome_pytorch.heads import _einsum_bf16_inputs_f32_output
+    from alphagenome_pytorch.layers import BilinearOp
 
     g = torch.Generator().manual_seed(0)
     a = torch.randn(2, 5, 3, 8, generator=g)
     b = torch.randn(2, 4, 3, 8, generator=g)
-    out = _einsum_bf16_inputs_f32_output("bdth,bath->bdat", a, b)
+    op = BilinearOp("bdth,bath->bdat")
+    out = _einsum_bf16_inputs_f32_output(op, a, b)
     ref = torch.einsum("bdth,bath->bdat", a.bfloat16().double(), b.bfloat16().double())
     assert out.dtype == torch.float32
     torch.testing.assert_close(out.double(), ref, rtol=1e-6, atol=1e-6)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        assert _einsum_bf16_inputs_f32_output("bdth,bath->bdat", a, b).dtype == torch.float32
+        assert _einsum_bf16_inputs_f32_output(op, a, b).dtype == torch.float32
 
 
 def test_top_k_ties_resolve_to_lower_index():
