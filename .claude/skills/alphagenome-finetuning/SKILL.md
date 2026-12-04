@@ -49,7 +49,7 @@ Gene-level RNA-seq (both off by default, see `docs/finetuning/cli.rst`):
 - `--gene-expr-eval` reports exon-based gene-expression correlations each
   validation epoch (`rna_seq_gene_log_expr_pearson_*`). Needs an annotation
   **with exon rows** — `--gene-expr-annotation`, falling back to `--gtf`.
-- Both `--gtf` and `--gene-expr-annotation` take parquet or GTF/GFF. Prefer
+- Both `--gtf` and `--gene-expr-annotation` take parquet or GTF (plain or `.gz`). Prefer
   parquet (`scripts/convert_gtf_to_parquet.py`): seconds vs minutes on startup,
   and one file with exon rows covers both features.
 

@@ -21,14 +21,34 @@ if TYPE_CHECKING:
 
 
 _PARQUET_SUFFIXES = ('.parquet', '.pq')
-_COMPRESSION_SUFFIXES = ('.gz',)
+_GFF_SUFFIXES = ('.gff', '.gff3')
+_UNSUPPORTED_COMPRESSION = ('.bgz', '.bz2', '.xz', '.zst', '.zip')
 
 
 def annotation_format(path: str | Path) -> Literal['gtf', 'parquet']:
-    """Return ``'parquet'`` for a parquet suffix and ``'gtf'`` for anything else."""
+    """Return ``'parquet'`` for a parquet suffix and ``'gtf'`` for anything else.
+
+    Raises:
+        ValueError: For files that cannot be read: a compressed parquet, a file
+            compressed with anything but gzip (``.gz``), or a GFF3 file.
+    """
     path = Path(path)
-    compressed = path.suffix.lower() in _COMPRESSION_SUFFIXES
+    if path.suffix.lower() in _UNSUPPORTED_COMPRESSION:
+        hint = (
+            "A bgzip file is also a valid gzip file, so rename it to end in .gz."
+            if path.suffix.lower() == '.bgz'
+            else "Recompress it with gzip."
+        )
+        raise ValueError(
+            f"Cannot read {path.name}: only .gz compression is supported. {hint}"
+        )
+    compressed = path.suffix.lower() == '.gz'
     suffix = (path.with_suffix('') if compressed else path).suffix.lower()
+    if suffix in _GFF_SUFFIXES:
+        raise ValueError(
+            f"Cannot read {path.name}: GFF3 annotations are not supported. "
+            "Use the GTF version of the annotation."
+        )
     if suffix not in _PARQUET_SUFFIXES:
         return 'gtf'
     if compressed:
@@ -37,6 +57,25 @@ def annotation_format(path: str | Path) -> Literal['gtf', 'parquet']:
             "Parquet compresses its own columns, so decompress it first."
         )
     return 'parquet'
+
+
+def _import_pyranges():
+    try:
+        import pyranges
+    except ImportError:
+        raise ImportError(
+            "pyranges is required to read GTF files: pip install pyranges. "
+            "A parquet annotation does not need it. "
+            "(scripts/convert_gtf_to_parquet.py converts a GTF once, but "
+            "itself runs on pyranges.)"
+        ) from None
+    return pyranges
+
+
+def _check_annotation_path(path: str | Path) -> None:
+    """Fail now, not on first use, if ``path`` cannot be read."""
+    if annotation_format(path) == 'gtf':
+        _import_pyranges()
 
 
 def read_annotation(
@@ -48,25 +87,20 @@ def read_annotation(
     those of them present in the file; a GTF is always read whole.
     """
     if annotation_format(path) == 'gtf':
-        try:
-            import pyranges
-        except ImportError:
-            raise ImportError(
-                "pyranges is required to read GTF files: pip install pyranges. "
-                "A parquet annotation (scripts/convert_gtf_to_parquet.py) does "
-                "not need it."
-            ) from None
-        return pyranges.read_gtf(str(path)).df
+        ranges = _import_pyranges().read_gtf(str(path))
+        # pyranges 0.x returns a PyRanges with .df; 1.x returns a DataFrame.
+        return ranges.df if hasattr(ranges, 'df') else ranges
 
     if columns is not None:
-        # Fall back to a full read for parquets pyarrow cannot inspect.
+        # Without pyarrow, or for a partitioned parquet directory, the schema
+        # cannot be read up front, so read every column.
         try:
             import pyarrow.parquet as pq
 
             available = set(pq.ParquetFile(path).schema_arrow.names)
-            return pd.read_parquet(path, columns=[c for c in columns if c in available])
-        except Exception:
-            pass
+        except (ImportError, OSError):
+            return pd.read_parquet(path)
+        return pd.read_parquet(path, columns=[c for c in columns if c in available])
     return pd.read_parquet(path)
 
 
@@ -149,8 +183,10 @@ class GeneAnnotation:
                   afterwards; the indices built from it would go stale.
 
         Raises:
-            ValueError: If the path is a gzipped parquet, or a DataFrame is
+            ValueError: If the path is a compressed parquet, a GFF3 file or a
+                file compressed with anything but gzip, or a DataFrame is
                 missing required columns or has no ``Feature == 'gene'`` rows.
+            ImportError: If the path is a GTF and pyranges is not installed.
         """
         self._df: pd.DataFrame | None = None
         self._gene_index: dict[str, GeneInfo] = {}
@@ -173,7 +209,7 @@ class GeneAnnotation:
             return
 
         self.annotation_path = Path(annotation)
-        annotation_format(self.annotation_path)  # reject a gzipped parquet early
+        _check_annotation_path(self.annotation_path)
 
     # Keep gtf_path as alias for backward compatibility
     @property
@@ -562,7 +598,7 @@ class PolyAAnnotation:
         self._df: pd.DataFrame | None = None
         self._has_gene_id: bool | None = None  # Detect on load
         self._gene_id_index: dict[str, pd.DataFrame] | None = None
-        annotation_format(self.polya_path)  # reject a gzipped parquet early
+        _check_annotation_path(self.polya_path)
 
     @property
     def df(self) -> pd.DataFrame:
