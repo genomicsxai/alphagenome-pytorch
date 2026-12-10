@@ -1,0 +1,635 @@
+"""Tests for serving several base networks from one ``agt serve`` process.
+
+Covers ``--weights VERSION=PATH`` parsing, :class:`ModelVersionPool` (default
+version, lazy loading, the resident limit, locking) and per-request routing
+by ``model_version`` over gRPC and REST. Networks are fakes; the CLI test
+patches out weight loading.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import threading
+from concurrent import futures
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import grpc
+import pytest
+import torch
+from torch import nn
+
+from alphagenome.models import dna_output
+from alphagenome.protos import dna_model_pb2, dna_model_service_pb2, dna_model_service_pb2_grpc
+
+from alphagenome_pytorch.extensions.serving.adapter import LocalDnaModelAdapter, SEQUENCE_LENGTH_16KB
+from alphagenome_pytorch.extensions.serving.grpc_service import LocalDnaModelService
+from alphagenome_pytorch.extensions.serving.rest_service import serve_rest
+from alphagenome_pytorch.extensions.serving.scorer import VariantScorer
+from alphagenome_pytorch.extensions.serving.versions import (
+    MODEL_VERSIONS,
+    ModelVersionPool,
+    UnknownModelVersionError,
+    default_model_version,
+    parse_weights,
+)
+
+from .serving_fakes import FakeAnndataModule, FakeRuntime, FakeScoringModel
+
+
+# ---------------------------------------------------------------------------
+# --weights parsing
+# ---------------------------------------------------------------------------
+
+
+def test_parse_plain_path_is_single_network():
+    assert parse_weights('model.pth') is None
+    assert parse_weights(['model.pth']) is None
+    # A path whose text before '=' is not a plain name stays a path.
+    assert parse_weights(['/data/run=3/model.pth']) is None
+    assert parse_weights(['./a=b.pth']) is None
+
+
+def test_parse_labelled_weights_keeps_order_and_upper_cases():
+    parsed = parse_weights(['fold_1=/w/f1.safetensors', 'ALL_FOLDS=/w/all.safetensors'])
+    assert parsed == {'FOLD_1': '/w/f1.safetensors', 'ALL_FOLDS': '/w/all.safetensors'}
+    assert list(parsed) == ['FOLD_1', 'ALL_FOLDS']
+    # The path may itself contain '='.
+    assert parse_weights(['FOLD_0=/w/a=b.pth']) == {'FOLD_0': '/w/a=b.pth'}
+
+
+@pytest.mark.parametrize(
+    ('values', 'message'),
+    [
+        (['FOLD_4=/w/f4.pth'], 'unknown model version'),
+        (['FOLD_0=/a.pth', 'fold_0=/b.pth'], 'more than once'),
+        (['FOLD_0=/a.pth', '/b.pth'], 'label every --weights'),
+        (['/a.pth', '/b.pth'], 'more than one plain'),
+        (['FOLD_0='], 'no path'),
+        ([], 'required'),
+    ],
+)
+def test_parse_weights_rejects(values, message):
+    with pytest.raises(ValueError, match=message):
+        parse_weights(values)
+
+
+def test_default_version_is_all_folds_else_first_given():
+    assert default_model_version(['FOLD_2', 'ALL_FOLDS']) == 'ALL_FOLDS'
+    assert default_model_version(['FOLD_2', 'FOLD_0']) == 'FOLD_2'
+
+
+# ---------------------------------------------------------------------------
+# ModelVersionPool
+# ---------------------------------------------------------------------------
+
+
+def _fake_adapter(version):
+    """An adapter-shaped object whose network is a real (tiny) module."""
+    return SimpleNamespace(version=version, runtime=SimpleNamespace(model=nn.Linear(2, 2)))
+
+
+class _Loader:
+    def __init__(self):
+        self.calls: list[tuple[str, str]] = []
+
+    def __call__(self, version, path):
+        self.calls.append((version, path))
+        return _fake_adapter(version)
+
+
+_WEIGHTS = {v: f'/w/{v.lower()}.safetensors' for v in MODEL_VERSIONS}
+
+
+def test_pool_loads_only_the_default_at_startup():
+    load = _Loader()
+    pool = ModelVersionPool(_WEIGHTS, load)
+    assert pool.default_version == 'ALL_FOLDS'
+    assert load.calls == [('ALL_FOLDS', '/w/all_folds.safetensors')]
+    assert pool.resident == ['ALL_FOLDS']
+
+
+def test_pool_uses_a_preloaded_default_without_loading():
+    load = _Loader()
+    first = _fake_adapter('ALL_FOLDS')
+    pool = ModelVersionPool(_WEIGHTS, load, adapters={'ALL_FOLDS': first})
+    assert load.calls == []
+    with pool.acquire('ALL_FOLDS') as adapter:
+        assert adapter is first
+
+
+def test_pool_default_without_all_folds_is_first_given():
+    load = _Loader()
+    pool = ModelVersionPool({'FOLD_2': '/f2', 'FOLD_0': '/f0'}, load)
+    assert pool.default_version == 'FOLD_2'
+    assert load.calls == [('FOLD_2', '/f2')]
+
+
+def test_pool_loads_a_version_on_first_use_then_keeps_it():
+    load = _Loader()
+    pool = ModelVersionPool(_WEIGHTS, load)
+    with pool.acquire('FOLD_1') as adapter:
+        assert adapter.version == 'FOLD_1'
+    with pool.acquire('FOLD_1') as again:
+        assert again is adapter
+    assert [v for v, _ in load.calls] == ['ALL_FOLDS', 'FOLD_1']
+    assert pool.resident == ['ALL_FOLDS', 'FOLD_1']
+
+
+def test_pool_resolve():
+    pool = ModelVersionPool({'ALL_FOLDS': '/a', 'FOLD_1': '/f1'}, _Loader())
+    # The official client sends '' when no version is set.
+    assert pool.resolve('') == 'ALL_FOLDS'
+    assert pool.resolve(None) == 'ALL_FOLDS'
+    assert pool.resolve('fold_1') == 'FOLD_1'
+    with pytest.raises(UnknownModelVersionError) as exc_info:
+        pool.resolve('FOLD_3')
+    message = str(exc_info.value)
+    assert 'FOLD_3' in message and 'ALL_FOLDS, FOLD_1' in message
+    assert isinstance(exc_info.value, ValueError)
+    with pytest.raises(UnknownModelVersionError):
+        pool.resolve(3)
+
+
+def test_pool_resident_limit_evicts_least_recently_used():
+    load = _Loader()
+    pool = ModelVersionPool(_WEIGHTS, load, resident=2)
+    with pool.acquire('FOLD_0') as fold_0:
+        pass
+    # Use ALL_FOLDS again, so FOLD_0 is now the least recently used.
+    with pool.acquire('ALL_FOLDS') as all_folds:
+        pass
+    with pool.acquire('FOLD_1'):
+        pass
+    assert pool.resident == ['ALL_FOLDS', 'FOLD_1']
+    # The evicted network's storage is released even though `fold_0` still
+    # refers to the adapter.
+    assert fold_0.runtime.model.weight.is_meta
+    assert not all_folds.runtime.model.weight.is_meta
+    # An evicted version loads again on demand.
+    with pool.acquire('FOLD_0') as reloaded:
+        assert reloaded is not fold_0
+    assert [v for v, _ in load.calls] == ['ALL_FOLDS', 'FOLD_0', 'FOLD_1', 'FOLD_0']
+    assert pool.resident == ['FOLD_0', 'FOLD_1']
+
+
+def test_pool_resident_one_swaps_networks():
+    load = _Loader()
+    pool = ModelVersionPool({'ALL_FOLDS': '/a', 'FOLD_0': '/f0'}, load, resident=1)
+    with pool.acquire('FOLD_0'):
+        pass
+    assert pool.resident == ['FOLD_0']
+    with pool.acquire('ALL_FOLDS'):
+        pass
+    assert pool.resident == ['ALL_FOLDS']
+    assert [v for v, _ in load.calls] == ['ALL_FOLDS', 'FOLD_0', 'ALL_FOLDS']
+
+
+def test_pool_rejects_bad_arguments():
+    with pytest.raises(ValueError):
+        ModelVersionPool({}, _Loader())
+    with pytest.raises(ValueError):
+        ModelVersionPool({'FOLD_9': '/x'}, _Loader())
+    with pytest.raises(ValueError):
+        ModelVersionPool(_WEIGHTS, _Loader(), resident=0)
+    with pytest.raises(ValueError):
+        ModelVersionPool({'FOLD_0': '/f0'}, _Loader(), default_version='ALL_FOLDS')
+
+
+def test_pool_load_never_overlaps_a_running_pass():
+    """A request for an unloaded version waits until the running pass ends."""
+    events: list[str] = []
+    in_pass = threading.Event()
+    finish_pass = threading.Event()
+
+    def load(version, path):
+        events.append(f'load {version}')
+        return _fake_adapter(version)
+
+    pool = ModelVersionPool({'ALL_FOLDS': '/a', 'FOLD_0': '/f0'}, load)
+    events.clear()
+
+    def running_pass():
+        with pool.acquire('ALL_FOLDS'):
+            events.append('pass start')
+            in_pass.set()
+            finish_pass.wait(timeout=5)
+            events.append('pass end')
+
+    def fold_request():
+        with pool.acquire('FOLD_0'):
+            events.append('fold pass')
+
+    first = threading.Thread(target=running_pass)
+    first.start()
+    assert in_pass.wait(timeout=5)
+    second = threading.Thread(target=fold_request)
+    second.start()
+    second.join(timeout=0.2)
+    assert second.is_alive()  # blocked behind the running pass
+    assert events == ['pass start']
+    finish_pass.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert events == ['pass start', 'pass end', 'load FOLD_0', 'fold pass']
+
+
+def test_pool_metadata_adapter_takes_no_lock():
+    metadata_adapter = object()
+    pool = ModelVersionPool(
+        {'ALL_FOLDS': '/a'}, _Loader(), metadata_adapter=metadata_adapter,
+    )
+    in_pass = threading.Event()
+    finish_pass = threading.Event()
+
+    def running_pass():
+        with pool.acquire('ALL_FOLDS'):
+            in_pass.set()
+            finish_pass.wait(timeout=5)
+
+    thread = threading.Thread(target=running_pass)
+    thread.start()
+    try:
+        assert in_pass.wait(timeout=5)
+        assert pool.metadata_adapter() is metadata_adapter
+    finally:
+        finish_pass.set()
+        thread.join(timeout=5)
+
+
+def test_pool_list_models():
+    pool = ModelVersionPool({'FOLD_0': '/f0', 'ALL_FOLDS': '/a'}, _Loader())
+    cards = pool.list_models()
+    assert [c['id'] for c in cards] == ['FOLD_0', 'ALL_FOLDS']
+    assert cards[1] == {
+        'id': 'ALL_FOLDS', 'kind': 'base', 'label': 'ALL_FOLDS',
+        'model_version': 'ALL_FOLDS', 'default': True, 'resident': True,
+    }
+    assert cards[0]['default'] is False and cards[0]['resident'] is False
+
+
+# ---------------------------------------------------------------------------
+# Transports
+# ---------------------------------------------------------------------------
+
+
+class _RecordingRuntime(FakeRuntime):
+    """A fake runtime that records which version ran each prediction."""
+
+    def __init__(self, version, calls):
+        super().__init__()
+        self.version = version
+        self.calls = calls
+
+    def predict(self, sequence, organism=None, **kwargs):
+        self.calls.append(self.version)
+        return super().predict(sequence, organism, **kwargs)
+
+
+def _transport_pool(monkeypatch, versions=('ALL_FOLDS', 'FOLD_0', 'FOLD_1')):
+    monkeypatch.setitem(__import__('sys').modules, 'anndata', FakeAnndataModule)
+    calls: list[str] = []
+    loaded: list[str] = []
+
+    def load(version, path):
+        del path
+        loaded.append(version)
+        runtime = _RecordingRuntime(version, calls)
+        return LocalDnaModelAdapter(runtime, scorer=VariantScorer(runtime, FakeScoringModel()))
+
+    pool = ModelVersionPool(
+        {v: f'/w/{v}' for v in versions}, load,
+        metadata_adapter=LocalDnaModelAdapter(FakeRuntime()),
+    )
+    return pool, calls, loaded
+
+
+@pytest.fixture
+def grpc_pool(monkeypatch):
+    pool, calls, loaded = _transport_pool(monkeypatch)
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    dna_model_service_pb2_grpc.add_DnaModelServiceServicer_to_server(
+        LocalDnaModelService(pool), server,
+    )
+    port = server.add_insecure_port('127.0.0.1:0')
+    server.start()
+    channel = grpc.insecure_channel(f'127.0.0.1:{port}')
+    try:
+        yield dna_model_service_pb2_grpc.DnaModelServiceStub(channel), calls, loaded
+    finally:
+        channel.close()
+        server.stop(grace=0.0)
+
+
+def _predict_request(model_version=''):
+    return dna_model_service_pb2.PredictSequenceRequest(
+        sequence='A' * SEQUENCE_LENGTH_16KB,
+        organism=dna_model_pb2.ORGANISM_HOMO_SAPIENS,
+        requested_outputs=[dna_output.OutputType.DNASE.to_proto()],
+        model_version=model_version,
+    )
+
+
+def _initial_metadata(call):
+    return dict(call.initial_metadata())
+
+
+def test_grpc_routes_by_model_version(grpc_pool):
+    stub, calls, loaded = grpc_pool
+    call = stub.PredictSequence(iter([_predict_request('FOLD_1')]))
+    assert len(list(call)) == 1
+    assert calls == ['FOLD_1']
+    assert loaded == ['ALL_FOLDS', 'FOLD_1']
+    assert _initial_metadata(call)['alphagenome-model-version'] == 'FOLD_1'
+
+
+def test_grpc_empty_model_version_uses_default(grpc_pool):
+    stub, calls, loaded = grpc_pool
+    call = stub.PredictSequence(iter([_predict_request('')]))
+    list(call)
+    assert calls == ['ALL_FOLDS']
+    assert loaded == ['ALL_FOLDS']
+    assert _initial_metadata(call)['alphagenome-model-version'] == 'ALL_FOLDS'
+
+
+def test_grpc_unserved_version_is_invalid_argument(grpc_pool):
+    stub, calls, loaded = grpc_pool
+    with pytest.raises(grpc.RpcError) as exc_info:
+        list(stub.PredictSequence(iter([_predict_request('FOLD_3')])))
+    assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    details = exc_info.value.details()
+    assert 'FOLD_3' in details and 'ALL_FOLDS, FOLD_0, FOLD_1' in details
+    assert calls == [] and loaded == ['ALL_FOLDS']
+
+
+def test_grpc_metadata_needs_no_network(grpc_pool):
+    stub, calls, loaded = grpc_pool
+    responses = list(stub.GetMetadata(
+        dna_model_service_pb2.MetadataRequest(organism=dna_model_pb2.ORGANISM_HOMO_SAPIENS)
+    ))
+    assert len(responses) == 1
+    assert responses[0].output_metadata
+    assert calls == [] and loaded == ['ALL_FOLDS']
+
+
+@pytest.fixture
+def rest_pool(monkeypatch):
+    pool, calls, loaded = _transport_pool(monkeypatch)
+    server = serve_rest(pool, host='127.0.0.1', port=0, wait=False)
+    host, port = server.server_address
+    try:
+        yield (host, port), calls, loaded
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _request(address, method, path, body=None):
+    conn = http.client.HTTPConnection(*address, timeout=10)
+    try:
+        payload = json.dumps(body).encode('utf-8') if body is not None else None
+        conn.request(method, path, body=payload, headers={'Content-Type': 'application/json'})
+        response = conn.getresponse()
+        return response.status, json.loads(response.read().decode('utf-8'))
+    finally:
+        conn.close()
+
+
+def _predict_body(**extra):
+    return {
+        'sequence': 'A' * SEQUENCE_LENGTH_16KB,
+        'organism': 'HOMO_SAPIENS',
+        'requested_outputs': ['DNASE'],
+        **extra,
+    }
+
+
+def test_rest_routes_by_model_version(rest_pool):
+    address, calls, loaded = rest_pool
+    status, payload = _request(
+        address, 'POST', '/v1/predict_sequence', _predict_body(model_version='fold_0'),
+    )
+    assert status == 200
+    assert payload['model_version'] == 'FOLD_0'
+    assert payload['output']['dnase'] is not None
+    assert calls == ['FOLD_0']
+    assert loaded == ['ALL_FOLDS', 'FOLD_0']
+
+
+def test_rest_omitted_model_version_uses_default(rest_pool):
+    address, calls, _ = rest_pool
+    status, payload = _request(address, 'POST', '/v1/predict_sequence', _predict_body())
+    assert status == 200
+    assert payload['model_version'] == 'ALL_FOLDS'
+    assert calls == ['ALL_FOLDS']
+
+
+def test_rest_variant_route_routes_by_model_version(rest_pool):
+    address, calls, _ = rest_pool
+    body = {
+        'interval': {'chromosome': 'chr1', 'start': 0, 'end': SEQUENCE_LENGTH_16KB},
+        'variant': {
+            'chromosome': 'chr1', 'position': 100,
+            'reference_bases': 'A', 'alternate_bases': 'C',
+        },
+        'requested_outputs': ['DNASE'],
+        'model_version': 'FOLD_1',
+    }
+    status, payload = _request(address, 'POST', '/v1/predict_variant', body)
+    assert status == 200, payload
+    assert payload['model_version'] == 'FOLD_1'
+
+
+def test_rest_unserved_version_is_400(rest_pool):
+    address, calls, loaded = rest_pool
+    status, payload = _request(
+        address, 'POST', '/v1/predict_sequence', _predict_body(model_version='FOLD_2'),
+    )
+    assert status == 400
+    assert 'FOLD_2' in payload['error']
+    assert 'ALL_FOLDS, FOLD_0, FOLD_1' in payload['error']
+    assert calls == [] and loaded == ['ALL_FOLDS']
+
+
+def test_rest_model_id_is_rejected_in_version_mode(rest_pool):
+    address, calls, _ = rest_pool
+    status, payload = _request(
+        address, 'POST', '/v1/predict_sequence', _predict_body(model_id='FOLD_0'),
+    )
+    assert status == 400
+    assert 'model_version' in payload['error']
+    status, _ = _request(
+        address, 'POST', '/v1/models/FOLD_0/predict_sequence', _predict_body(),
+    )
+    assert status == 400
+    assert calls == []
+
+
+def test_rest_models_lists_versions(rest_pool):
+    address, _, _ = rest_pool
+    status, payload = _request(address, 'GET', '/v1/models')
+    assert status == 200
+    assert payload['default_model_version'] == 'ALL_FOLDS'
+    assert [m['model_version'] for m in payload['models']] == ['ALL_FOLDS', 'FOLD_0', 'FOLD_1']
+    assert [m['resident'] for m in payload['models']] == [True, False, False]
+
+
+def test_rest_output_metadata_lists_versions(rest_pool):
+    address, calls, loaded = rest_pool
+    status, payload = _request(address, 'GET', '/v1/output_metadata?organism=HOMO_SAPIENS')
+    assert status == 200
+    assert payload['model_versions'] == ['ALL_FOLDS', 'FOLD_0', 'FOLD_1']
+    assert payload['default_model_version'] == 'ALL_FOLDS'
+    assert payload['model_version'] == 'ALL_FOLDS'
+    assert payload['metadata']['outputs']['DNASE']
+    status, payload = _request(address, 'GET', '/v1/output_metadata?model_version=FOLD_1')
+    assert status == 200 and payload['model_version'] == 'FOLD_1'
+    status, payload = _request(address, 'GET', '/v1/output_metadata?model_version=FOLD_3')
+    assert status == 400 and 'FOLD_3' in payload['error']
+    # Metadata never loads or runs a network.
+    assert calls == [] and loaded == ['ALL_FOLDS']
+
+
+# ---------------------------------------------------------------------------
+# CLI construction
+# ---------------------------------------------------------------------------
+
+
+def _version_args(tmp_path, weights, **overrides):
+    fasta = tmp_path / 'genome.fa'
+    fasta.write_text('>chr1\n' + 'ACGT' * 64 + '\n')
+    base = dict(
+        checkpoint=None,
+        adapter_catalog=None,
+        weights=weights,
+        fasta=str(fasta),
+        gtf=None,
+        polya=None,
+        device='cpu',
+        track_metadata=None,
+        log_level='INFO',
+        resident=None,
+    )
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def _stub_model():
+    model = torch.nn.Module()
+    model.num_organisms = 2
+    return model
+
+
+def _weights_files(tmp_path, versions):
+    paths = {}
+    for version in versions:
+        path = tmp_path / f'{version.lower()}.safetensors'
+        path.write_bytes(b'')
+        paths[version] = str(path)
+    return paths
+
+
+def test_build_version_pool_shares_everything_but_the_network(tmp_path):
+    from alphagenome_pytorch.extensions.serving.cli import (
+        _build_version_pool,
+        _parse_weights_args,
+    )
+
+    files = _weights_files(tmp_path, ['FOLD_1', 'ALL_FOLDS'])
+    args = _version_args(tmp_path, [f'FOLD_1={files["FOLD_1"]}', f'ALL_FOLDS={files["ALL_FOLDS"]}'])
+    versions = _parse_weights_args(args)
+    assert list(versions) == ['FOLD_1', 'ALL_FOLDS']
+
+    loaded: list[str] = []
+
+    def load_base_model(path, device):
+        loaded.append(path)
+        return _stub_model()
+
+    catalog = MagicMock()
+    catalog.organisms = []
+    with (
+        patch('alphagenome_pytorch.extensions.serving.cli._load_base_model', side_effect=load_base_model),
+        patch('alphagenome_pytorch.extensions.serving.cli._load_metadata_catalog', return_value=catalog),
+    ):
+        pool = _build_version_pool(args, versions)
+        # Startup loads the default network only, even though FOLD_1 came first.
+        assert pool.default_version == 'ALL_FOLDS'
+        assert loaded == [files['ALL_FOLDS']]
+        with pool.acquire('ALL_FOLDS') as default:
+            pass
+        with pool.acquire('FOLD_1') as fold:
+            pass
+    assert loaded == [files['ALL_FOLDS'], files['FOLD_1']]
+
+    assert isinstance(fold, LocalDnaModelAdapter)
+    assert isinstance(fold.scorer, VariantScorer)
+    assert fold.runtime.model is not default.runtime.model
+    assert fold.scorer.scoring_model.model is fold.runtime.model
+    assert fold.scorer.runtime is fold.runtime
+    # Shared: FASTA handles, track metadata, annotations, scoring metadata.
+    assert fold.runtime.sequence_source is default.runtime.sequence_source
+    assert fold.runtime.metadata_catalog is catalog
+    assert default.runtime.metadata_catalog is catalog
+    scoring, default_scoring = fold.scorer.scoring_model, default.scorer.scoring_model
+    assert scoring._fasta_extractor is default_scoring._fasta_extractor
+    assert scoring._track_metadata is default_scoring._track_metadata
+    # Output metadata comes from a network-free adapter.
+    assert pool.metadata_adapter().runtime.model is None
+    assert pool.metadata_adapter().runtime.metadata_catalog is catalog
+
+
+def test_parse_weights_args_single_plain_path_unchanged(tmp_path):
+    from alphagenome_pytorch.extensions.serving.cli import _parse_weights_args
+
+    args = _version_args(tmp_path, ['/fake/model.pth'])
+    assert _parse_weights_args(args) is None
+    assert args.weights == '/fake/model.pth'
+
+
+@pytest.mark.parametrize(
+    ('overrides', 'message'),
+    [
+        ({'checkpoint': '/c.delta.pth'}, 'base networks only'),
+        ({'adapter_catalog': '/cat.yaml'}, 'base networks only'),
+        ({'resident': 0}, 'at least 1'),
+    ],
+)
+def test_parse_weights_args_rejects(tmp_path, overrides, message):
+    from alphagenome_pytorch.extensions.serving.cli import _parse_weights_args
+
+    files = _weights_files(tmp_path, ['ALL_FOLDS'])
+    args = _version_args(tmp_path, [f'ALL_FOLDS={files["ALL_FOLDS"]}'], **overrides)
+    with pytest.raises(SystemExit, match=message):
+        _parse_weights_args(args)
+
+
+def test_parse_weights_args_rejects_missing_files_and_stray_resident(tmp_path):
+    from alphagenome_pytorch.extensions.serving.cli import _parse_weights_args
+
+    args = _version_args(tmp_path, ['ALL_FOLDS=/nope/all.safetensors'])
+    with pytest.raises(SystemExit, match='not found: ALL_FOLDS=/nope'):
+        _parse_weights_args(args)
+    args = _version_args(tmp_path, ['/fake/model.pth'], resident=2)
+    with pytest.raises(SystemExit, match='--resident applies'):
+        _parse_weights_args(args)
+    args = _version_args(tmp_path, ['FOLD_7=/w.pth'])
+    with pytest.raises(SystemExit, match='unknown model version'):
+        _parse_weights_args(args)
+
+
+def test_serve_argparse_accepts_repeated_weights():
+    from alphagenome_pytorch.cli.serve import register
+
+    parser = argparse.ArgumentParser()
+    register(parser.add_subparsers())
+    args = parser.parse_args([
+        'serve', '--weights', 'ALL_FOLDS=/a', '--weights', 'FOLD_0=/f0',
+        '--fasta', 'hg38.fa', '--resident', '2',
+    ])
+    assert args.weights == ['ALL_FOLDS=/a', 'FOLD_0=/f0']
+    assert args.resident == 2
+    args = parser.parse_args(['serve', '--weights', '/m.pth', '--fasta', 'hg38.fa'])
+    assert args.weights == ['/m.pth'] and args.resident is None

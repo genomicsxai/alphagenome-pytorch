@@ -252,6 +252,7 @@ def _iter_output_payloads(
 
 
 _MODEL_ID_METADATA_KEY = "alphagenome-model-id"
+_MODEL_VERSION_METADATA_KEY = "alphagenome-model-version"
 
 
 def _organism_or_none(organism: Any) -> Any:
@@ -269,9 +270,17 @@ def _organism_or_none(organism: Any) -> Any:
 class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
     """gRPC implementation of notebook-critical DNA model methods.
 
-    Accepts either a singleton :class:`LocalDnaModelAdapter` (the
-    official-client-compatible mode) or a :class:`ServedModelRouter` (catalog
-    mode). In catalog mode, every RPC must include the metadata header
+    Accepts a singleton :class:`LocalDnaModelAdapter` (the
+    official-client-compatible mode), a :class:`ModelVersionPool` (several
+    base networks), or a :class:`ServedModelRouter` (catalog mode).
+
+    With a pool, each request's ``model_version`` field picks the network.
+    An empty field (the official client's default) means the pool's default
+    version. A version that is not served returns INVALID_ARGUMENT naming the
+    served ones. The response's initial metadata carries
+    ``alphagenome-model-version`` with the version that ran.
+
+    In catalog mode, every RPC must include the metadata header
     ``alphagenome-model-id``; missing it returns FAILED_PRECONDITION and
     unknown ids return NOT_FOUND.
     """
@@ -286,18 +295,29 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
         from alphagenome_pytorch.extensions.serving.router import (
             ServedModelRouter,
         )
+        from alphagenome_pytorch.extensions.serving.versions import (
+            ModelVersionPool,
+        )
+        self.router = None
+        self.versions = None
+        self.adapter = None
         if isinstance(adapter, ServedModelRouter):
             self.router = adapter
-            self.adapter = None
+        elif isinstance(adapter, ModelVersionPool):
+            self.versions = adapter
         else:
-            self.router = None
             self.adapter = adapter
         self.bytes_per_chunk = bytes_per_chunk
         self.compression_type = compression_type
 
     @contextlib.contextmanager
-    def _acquire(self, context):
-        """Yield the per-request adapter, holding the router lock in catalog mode.
+    def _acquire(self, context, model_version: str | None = None, *, metadata: bool = False):
+        """Yield the per-request adapter, holding the router or pool lock.
+
+        With a :class:`ModelVersionPool`, ``model_version`` (the request's
+        field) picks the network; :class:`UnknownModelVersionError` maps to
+        INVALID_ARGUMENT. ``metadata=True`` (GetMetadata, which has no version
+        field) needs no network, so it takes no lock.
 
         Enforces catalog-mode metadata rules by raising typed exceptions —
         :class:`_CatalogModelIdMissing` (mapped to ``FAILED_PRECONDITION`` when
@@ -311,6 +331,15 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
         body so a concurrent RPC cannot re-swap it mid-forward. Keep only the
         model computation inside the block; stream after release.
         """
+        if self.versions is not None:
+            if metadata:
+                yield self.versions.metadata_adapter()
+                return
+            version = self.versions.resolve(model_version)
+            context.send_initial_metadata(((_MODEL_VERSION_METADATA_KEY, version),))
+            with self.versions.acquire(version) as adapter:
+                yield adapter
+            return
         if self.router is None:
             yield self.adapter
             return
@@ -340,7 +369,7 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
     def PredictSequence(self, request_iterator, context):
         try:
             request = _first_request(request_iterator, 'PredictSequence')
-            with self._acquire(context) as adapter:
+            with self._acquire(context, request.model_version) as adapter:
                 output = adapter.predict_sequence(
                     sequence=request.sequence,
                     organism=_organism_or_none(request.organism),
@@ -361,7 +390,7 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
         try:
             request = _first_request(request_iterator, 'PredictInterval')
             interval = genome.Interval.from_proto(request.interval)
-            with self._acquire(context) as adapter:
+            with self._acquire(context, request.model_version) as adapter:
                 output = adapter.predict_interval(
                     interval=interval,
                     organism=_organism_or_none(request.organism),
@@ -383,7 +412,7 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
             request = _first_request(request_iterator, 'PredictVariant')
             interval = genome.Interval.from_proto(request.interval)
             variant = genome.Variant.from_proto(request.variant)
-            with self._acquire(context) as adapter:
+            with self._acquire(context, request.model_version) as adapter:
                 output = adapter.predict_variant(
                     interval=interval,
                     variant=variant,
@@ -417,7 +446,7 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
             request = _first_request(request_iterator, 'ScoreVariant')
             interval = genome.Interval.from_proto(request.interval)
             variant = genome.Variant.from_proto(request.variant)
-            with self._acquire(context) as adapter:
+            with self._acquire(context, request.model_version) as adapter:
                 scores = adapter.score_variant(
                     interval=interval,
                     variant=variant,
@@ -446,7 +475,7 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
                 if request.HasField('interval_variant')
                 else None
             )
-            with self._acquire(context) as adapter:
+            with self._acquire(context, request.model_version) as adapter:
                 scores_nested = adapter.score_ism_variants(
                     interval=interval,
                     ism_interval=ism_interval,
@@ -468,7 +497,7 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
 
     def GetMetadata(self, request, context):
         try:
-            with self._acquire(context) as adapter:
+            with self._acquire(context, metadata=True) as adapter:
                 metadata = adapter.output_metadata(_organism_or_none(request.organism))
             output_metadata = []
             for output_type in dna_output.OutputType:
@@ -504,9 +533,10 @@ def serve_grpc(
 ) -> grpc.Server:
     """Start a local gRPC server that implements ``DnaModelService``.
 
-    ``target`` may be a :class:`LocalDnaModelAdapter` (singleton mode) or a
-    :class:`ServedModelRouter` (catalog mode). Catalog mode requires every
-    request to pass ``alphagenome-model-id`` metadata.
+    ``target`` may be a :class:`LocalDnaModelAdapter` (singleton mode), a
+    :class:`ModelVersionPool` (requests pick a network by ``model_version``)
+    or a :class:`ServedModelRouter` (catalog mode). Catalog mode requires
+    every request to pass ``alphagenome-model-id`` metadata.
 
     ``tls`` is ``(private_key, certificate_chain)`` as PEM bytes. With it, the
     port serves TLS; without it, the port serves plaintext.

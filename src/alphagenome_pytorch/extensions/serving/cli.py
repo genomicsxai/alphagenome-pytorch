@@ -8,6 +8,7 @@ user actually invokes the ``serve`` subcommand.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
 import ssl
@@ -298,16 +299,24 @@ def _build_checkpoint_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
     return LocalDnaModelAdapter(runtime, scorer=scorer)
 
 
-def _build_weights_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
-    """Construct a variant-scoring adapter from a pretrained weights file."""
+def _load_base_model(weights_path: str, device: str) -> torch.nn.Module:
+    """Load one pretrained AlphaGenome network onto ``device``."""
     model = AlphaGenome(num_organisms=2)
-    state_dict = torch.load(args.weights, map_location=args.device, weights_only=True)
+    state_dict = torch.load(weights_path, map_location=device, weights_only=True)
     model.load_state_dict(state_dict, strict=False)
-    model.to(args.device)
+    del state_dict
+    model.to(device)
     model.eval()
+    return model
 
-    # Load track metadata via the canonical catalog path.
-    metadata_catalog = _load_metadata_catalog(args, include_bundled=True)
+
+def _weights_adapter(
+    args: argparse.Namespace,
+    weights_path: str,
+    metadata_catalog: TrackMetadataCatalog | None,
+) -> LocalDnaModelAdapter:
+    """Build a variant-scoring adapter around the network in ``weights_path``."""
+    model = _load_base_model(weights_path, args.device)
 
     # Construct the runtime directly — no VariantScoringModel bridge.
     runtime = AlphaGenomePredictionRuntime(
@@ -324,6 +333,62 @@ def _build_weights_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
         metadata_catalog=metadata_catalog,
     )
     return LocalDnaModelAdapter(runtime, scorer=scorer)
+
+
+def _build_weights_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
+    """Construct a variant-scoring adapter from a pretrained weights file."""
+    # Load track metadata via the canonical catalog path.
+    metadata_catalog = _load_metadata_catalog(args, include_bundled=True)
+    return _weights_adapter(args, args.weights, metadata_catalog)
+
+
+def _with_model(template, model):
+    """Shallow copy of a runtime or scoring model that runs ``model``.
+
+    The copy shares everything else with ``template``: the FASTA handles, the
+    track metadata, and the parsed gene and polyA annotations.
+    """
+    clone = copy.copy(template)
+    clone.model = model
+    return clone
+
+
+def _build_version_pool(args: argparse.Namespace, weights: dict[str, str]):
+    """Construct a :class:`ModelVersionPool` from labelled ``--weights``.
+
+    The default version is built exactly as single-network serving builds its
+    adapter, so its cold start does not change. Other versions load on first
+    use and reuse that adapter's FASTA, metadata, annotations and scorer
+    settings: only the network differs.
+    """
+    from .versions import ModelVersionPool, default_model_version
+
+    default = default_model_version(list(weights))
+    metadata_catalog = _load_metadata_catalog(args, include_bundled=True)
+    first = _weights_adapter(args, weights[default], metadata_catalog)
+
+    # Network-free templates. They keep the shared state alive after the
+    # default network is evicted, without keeping that network on the device.
+    runtime_template = _with_model(first.runtime, None)
+    scoring_template = _with_model(first.scorer.scoring_model, None)
+
+    def load(version: str, path: str) -> LocalDnaModelAdapter:
+        model = _load_base_model(path, args.device)
+        runtime = _with_model(runtime_template, model)
+        scoring_model = _with_model(scoring_template, model)
+        return LocalDnaModelAdapter(
+            runtime, scorer=VariantScorer(runtime, scoring_model),
+        )
+
+    return ModelVersionPool(
+        weights,
+        load,
+        default_version=default,
+        resident=getattr(args, "resident", None),
+        adapters={default: first},
+        # Output metadata reads only the runtime's catalog, never the network.
+        metadata_adapter=LocalDnaModelAdapter(runtime_template),
+    )
 
 
 def _build_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
@@ -546,6 +611,45 @@ def _grpc_accepts_tls(private_key: bytes, certificate_chain: bytes) -> bool:
         probe.stop(None)
 
 
+def _parse_weights_args(args: argparse.Namespace) -> dict[str, str] | None:
+    """Validate ``--weights`` and ``--resident``.
+
+    Returns ``{version: path}`` for labelled weights. For one plain path,
+    sets ``args.weights`` to that path (the single-network code paths read
+    it as a string) and returns ``None``.
+    """
+    from .versions import parse_weights
+
+    try:
+        versions = parse_weights(args.weights)
+    except ValueError as exc:
+        raise SystemExit(f"agt serve: {exc}") from None
+
+    resident = getattr(args, "resident", None)
+    if versions is None:
+        if not isinstance(args.weights, str):
+            (args.weights,) = args.weights
+        if resident is not None:
+            raise SystemExit(
+                "agt serve: --resident applies to labelled weights "
+                "(--weights VERSION=PATH)."
+            )
+        return None
+
+    if args.checkpoint or getattr(args, "adapter_catalog", None):
+        raise SystemExit(
+            "agt serve: --weights VERSION=PATH serves base networks only. "
+            "With --checkpoint or --adapter-catalog, give one plain "
+            "--weights PATH: the base the fine-tune was trained on."
+        )
+    if resident is not None and resident < 1:
+        raise SystemExit("agt serve: --resident must be at least 1.")
+    missing = [f"{v}={p}" for v, p in versions.items() if not Path(p).is_file()]
+    if missing:
+        raise SystemExit(f"agt serve: weights not found: {', '.join(missing)}")
+    return versions
+
+
 def run(args: argparse.Namespace) -> int:
     """Start the serving process based on parsed *args*."""
     logging.basicConfig(
@@ -560,8 +664,16 @@ def run(args: argparse.Namespace) -> int:
         )
 
     tls = _read_grpc_tls(args)
+    versions = _parse_weights_args(args)
 
-    if catalog_path:
+    if versions:
+        target = _build_version_pool(args, versions)
+        LOGGER.info(
+            "Serving model versions %s (default %s; resident limit %s)",
+            ", ".join(target.versions), target.default_version,
+            target.limit if target.limit is not None else "none",
+        )
+    elif catalog_path:
         target = _build_catalog_router(args)
         LOGGER.info("Catalog mode: serving %d models", len(target.model_ids))
     else:

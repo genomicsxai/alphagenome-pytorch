@@ -23,8 +23,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         ),
     )
 
-    p.add_argument("--weights", required=True,
-                   help="Path to AlphaGenome PyTorch weights file. With --checkpoint, this is the base/pretrained weights path.")
+    p.add_argument("--weights", required=True, action="append",
+                   metavar="[VERSION=]PATH",
+                   help="Path to AlphaGenome PyTorch weights file. With --checkpoint "
+                        "or --adapter-catalog, this is the base/pretrained weights path. "
+                        "To serve several base networks from one process, repeat it as "
+                        "VERSION=PATH, where VERSION is ALL_FOLDS or FOLD_0..FOLD_3; "
+                        "each request then picks one by model_version. The default "
+                        "version is ALL_FOLDS if served, else the first one given.")
+    p.add_argument("--resident", type=int, default=None, metavar="N",
+                   help="With VERSION=PATH weights: keep at most N networks loaded, "
+                        "evicting the least recently used. Default: keep every "
+                        "network that was asked for.")
     p.add_argument("--checkpoint", default=None,
                    help="Optional fine-tuned checkpoint or bundle URI to serve. "
                         "Accepts a `.delta.pth`/`.safetensors` file path, a local "
@@ -33,7 +43,8 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--adapter-catalog", default=None,
                    help="Path to a YAML/JSON catalog file describing multiple "
                         "adapter bundles to serve over a shared base. Mutually "
-                        "exclusive with --checkpoint. REST `/v1/models` endpoints "
+                        "exclusive with --checkpoint and VERSION=PATH weights. REST "
+                        "`/v1/models` endpoints "
                         "become available; gRPC requires alphagenome-model-id "
                         "metadata on every request.")
     p.add_argument("--transfer-config", default=None,
