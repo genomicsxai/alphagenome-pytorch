@@ -109,6 +109,22 @@ def test_named_outputs_without_catalog_uses_placeholders():
 
 
 @pytest.mark.unit
+def test_model_named_outputs_loads_catalog_when_keeping_padding():
+    """include_padding=True on a model without a catalog uses built-in metadata."""
+    from types import SimpleNamespace
+
+    from alphagenome_pytorch.model import AlphaGenome
+
+    model = SimpleNamespace(_track_metadata_catalog=None)
+    outputs = {"procap": {128: torch.randn(1, 4, 128)}}
+    named = AlphaGenome.named_outputs(model, outputs, organism=0, include_padding=True)
+
+    assert named.procap[128].num_tracks == 128
+    assert int(named.procap[128].padding_mask().sum()) == 12
+    assert model._track_metadata_catalog is not None
+
+
+@pytest.mark.unit
 def test_no_catalog_without_include_padding_raises():
     """Without a catalog, include_padding=False (default) raises ValueError."""
     outputs = {"atac": {128: torch.randn(1, 4, 2)}}
@@ -718,6 +734,21 @@ def test_named_track_tensor_padding_mask():
     mask = named.atac[128].padding_mask()
     assert mask.tolist() == [True, True, True, False, False]
     assert mask.dtype == torch.bool
+    torch.testing.assert_close(
+        catalog.valid_track_mask("atac", organism="human", num_tracks=5), mask
+    )
+
+
+@pytest.mark.unit
+def test_catalog_valid_track_mask_requires_matching_metadata():
+    catalog = TrackMetadataCatalog.from_rows(_make_padding_rows())
+
+    with pytest.raises(KeyError, match="No metadata found"):
+        catalog.valid_track_mask("atac", organism="mouse", num_tracks=5)
+    with pytest.raises(ValueError, match="tensor has 4"):
+        catalog.valid_track_mask("atac", organism="human", num_tracks=4)
+    with pytest.raises(ValueError, match="Unknown organism"):
+        catalog.valid_track_mask("atac", organism="typo", num_tracks=5)
 
 
 @pytest.mark.unit

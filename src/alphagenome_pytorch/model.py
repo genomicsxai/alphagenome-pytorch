@@ -494,13 +494,16 @@ class AlphaGenome(nn.Module):
             outputs: Raw model output dict.
             organism: Organism index or name.
             strict_metadata: If True, raise on missing/mismatched metadata.
-            metadata_catalog: Override the model's attached catalog.
+            metadata_catalog: Override the model's attached catalog. If
+                neither is set, the built-in catalog is loaded and attached.
             channels_last: If True, track axis is last dimension.
             include_padding: If True, keep padding tracks. If False
                 (default), padding tracks are stripped.
         """
         catalog = metadata_catalog if metadata_catalog is not None else self._track_metadata_catalog
-        if catalog is None and not include_padding:
+        if catalog is None:
+            # Without a catalog every channel is a "Padding" placeholder, so
+            # include_padding=True would give an all-False padding_mask().
             catalog = TrackMetadataCatalog.load_builtin()
             self._track_metadata_catalog = catalog
         return NamedOutputs.from_raw(
@@ -1010,7 +1013,8 @@ class AlphaGenome(nn.Module):
                 float dtype — autocast handles weight/input casting.
             organism_index: Organism index per batch (B,). 0=human, 1=mouse.
             named_outputs: If True, return a ``NamedOutputs`` wrapper instead
-                of a raw dict.
+                of a raw dict. If no catalog is attached, the built-in
+                catalog is loaded and attached.
             strict_metadata: If True, raise when metadata is missing or
                 mismatched for named outputs. If False, fallback placeholders
                 are used.
