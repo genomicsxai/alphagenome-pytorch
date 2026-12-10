@@ -935,6 +935,67 @@ def test_load_base_model_allows_missing_track_means(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Every route Coarse calls honours model_version
+# ---------------------------------------------------------------------------
+
+_VARIANT = {
+    'chromosome': 'chr1', 'position': 100,
+    'reference_bases': 'A', 'alternate_bases': 'C',
+}
+_INTERVAL = {'chromosome': 'chr1', 'start': 0, 'end': SEQUENCE_LENGTH_16KB}
+
+_COARSE_ROUTES = {
+    '/v1/predict_sequence': _predict_body(),
+    '/v1/predict_interval': {
+        'interval': _INTERVAL, 'organism': 'HOMO_SAPIENS', 'requested_outputs': ['DNASE'],
+    },
+    '/v1/predict_variant': {
+        'interval': _INTERVAL, 'variant': _VARIANT,
+        'organism': 'HOMO_SAPIENS', 'requested_outputs': ['DNASE'],
+    },
+    '/v1/score_variant': {
+        'interval': _INTERVAL, 'variant': _VARIANT, 'organism': 'HOMO_SAPIENS',
+        'variant_scorers': [{
+            'type': 'center_mask', 'requested_output': 'DNASE',
+            'width': 501, 'aggregation_type': 'DIFF_SUM',
+        }],
+    },
+    '/v1/explain_interval': {
+        'interval': _INTERVAL,
+        'target_interval': {'chromosome': 'chr1', 'start': 100, 'end': 200},
+        'organism': 'HOMO_SAPIENS', 'requested_output': 'dnase', 'resolution': 1,
+        'track_indices': [0], 'method': 'input_x_gradient', 'reduction': 'sum',
+    },
+}
+
+
+@pytest.mark.parametrize('route', sorted(_COARSE_ROUTES))
+def test_rest_every_model_route_honours_model_version(monkeypatch, route):
+    """Each route runs on the network that ``model_version`` names."""
+    pool, _, loaded = _transport_pool(monkeypatch)
+    acquired: list[str] = []
+    acquire = pool.acquire
+
+    def spy(version):
+        acquired.append(version)
+        return acquire(version)
+
+    monkeypatch.setattr(pool, 'acquire', spy)
+    for address in _start_rest(pool):
+        body = {**_COARSE_ROUTES[route], 'model_version': 'FOLD_1'}
+        status, payload = _request(address, 'POST', route, body)
+        assert status == 200, payload
+        assert payload['model_version'] == 'FOLD_1'
+        assert acquired == ['FOLD_1']
+        assert loaded == ['ALL_FOLDS', 'FOLD_1']
+
+        status, payload = _request(address, 'POST', route, _COARSE_ROUTES[route])
+        assert status == 200, payload
+        assert payload['model_version'] == 'ALL_FOLDS'
+        assert acquired == ['FOLD_1', 'ALL_FOLDS']
+
+
+# ---------------------------------------------------------------------------
 # Single-network mode: one model call at a time across both transports
 # ---------------------------------------------------------------------------
 
