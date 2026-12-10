@@ -109,6 +109,22 @@ def test_named_outputs_without_catalog_uses_placeholders():
 
 
 @pytest.mark.unit
+def test_model_named_outputs_loads_catalog_when_keeping_padding():
+    """include_padding=True on a model without a catalog uses built-in metadata."""
+    from types import SimpleNamespace
+
+    from alphagenome_pytorch.model import AlphaGenome
+
+    model = SimpleNamespace(_track_metadata_catalog=None)
+    outputs = {"procap": {128: torch.randn(1, 4, 128)}}
+    named = AlphaGenome.named_outputs(model, outputs, organism=0, include_padding=True)
+
+    assert named.procap[128].num_tracks == 128
+    assert int(named.procap[128].padding_mask().sum()) == 12
+    assert model._track_metadata_catalog is not None
+
+
+@pytest.mark.unit
 def test_no_catalog_without_include_padding_raises():
     """Without a catalog, include_padding=False (default) raises ValueError."""
     outputs = {"atac": {128: torch.randn(1, 4, 2)}}
