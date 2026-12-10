@@ -61,7 +61,6 @@ cd data/annotations
 
 # Gene Annotations
 wget https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/gencode.v46.annotation.gtf.gz
-gunzip gencode.v46.annotation.gtf.gz
 
 # PolyA Annotations (for PolyadenylationScorer)
 wget https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/gencode.v46.metadata.PolyA_feature.gz
@@ -70,12 +69,12 @@ cd ../..
 ```
 
 ### 2. Convert to Parquet (Recommended)
-Parquet files load 50-100x faster than GTF/GFF.
+Parquet files load 50-100x faster than GTF.
 
 ```bash
 # Convert Gene Annotations
 python scripts/convert_gtf_to_parquet.py \
-    --input data/annotations/gencode.v46.annotation.gtf \
+    --input data/annotations/gencode.v46.annotation.gtf.gz \
     --output data/annotations/gencode.v46.annotation.parquet
 
 # Process PolyA Annotations (creates linked parquet with Ensembl IDs)
