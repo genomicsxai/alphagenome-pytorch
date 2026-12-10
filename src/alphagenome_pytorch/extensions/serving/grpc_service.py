@@ -319,12 +319,14 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
 
     @contextlib.contextmanager
     def _acquire(self, context, model_version: str | None = None, *, metadata: bool = False):
-        """Yield the per-request adapter, holding the router or pool lock.
+        """Yield the per-request adapter, holding the router, pool or model lock.
 
         With a :class:`ModelVersionPool`, ``model_version`` (the request's
         field) picks the network; :class:`UnknownModelVersionError` maps to
-        INVALID_ARGUMENT. ``metadata=True`` (GetMetadata, which has no version
-        field) needs no network, so it takes no lock.
+        INVALID_ARGUMENT. A single adapter is held under its ``model_lock``,
+        so model calls run one at a time. ``metadata=True`` (GetMetadata,
+        which has no version field) needs no network: with a pool or a single
+        adapter it takes no lock.
 
         Enforces catalog-mode metadata rules by raising typed exceptions —
         :class:`_CatalogModelIdMissing` (mapped to ``FAILED_PRECONDITION`` when
@@ -357,7 +359,13 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
         if not metadata:
             reject_undeclared_model_version(model_version)
         if self.router is None:
-            yield self.adapter
+            if metadata:
+                yield self.adapter
+                return
+            # One pass at a time, shared with the REST server (see
+            # LocalDnaModelAdapter.model_lock).
+            with self.adapter.model_lock:
+                yield self.adapter
             return
         from alphagenome_pytorch.extensions.serving.router import (
             ModelNotFoundError,

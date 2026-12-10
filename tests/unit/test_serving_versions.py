@@ -12,6 +12,7 @@ import argparse
 import http.client
 import json
 import threading
+import time
 from concurrent import futures
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -931,3 +932,106 @@ def test_load_base_model_allows_missing_track_means(tmp_path):
 
     with pytest.warns(UserWarning, match='track_means'):
         _load_tiny(path)
+
+
+# ---------------------------------------------------------------------------
+# Single-network mode: one model call at a time across both transports
+# ---------------------------------------------------------------------------
+
+
+class _CountingLock:
+    """An RLock that counts the threads waiting for it."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._count_lock = threading.Lock()
+        self.waiting = 0
+
+    def __enter__(self):
+        with self._count_lock:
+            self.waiting += 1
+        self._lock.acquire()
+        with self._count_lock:
+            self.waiting -= 1
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+
+class _BlockingRuntime(FakeRuntime):
+    """A fake runtime whose passes block until released, counting overlap."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_pass = threading.Event()
+        self.release = threading.Event()
+        self._count_lock = threading.Lock()
+        self.active = 0
+        self.max_active = 0
+        self.passes = 0
+
+    def predict(self, sequence, organism=None, **kwargs):
+        with self._count_lock:
+            self.active += 1
+            self.passes += 1
+            self.max_active = max(self.max_active, self.active)
+        self.in_pass.set()
+        try:
+            assert self.release.wait(timeout=10), 'pass was never released'
+            return super().predict(sequence, organism, **kwargs)
+        finally:
+            with self._count_lock:
+                self.active -= 1
+
+
+def _wait_for(predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_single_network_runs_one_pass_at_a_time(monkeypatch):
+    """REST and gRPC share one lock per adapter; metadata does not wait."""
+    monkeypatch.setitem(__import__('sys').modules, 'anndata', FakeAnndataModule)
+    runtime = _BlockingRuntime()
+    adapter = LocalDnaModelAdapter(runtime)
+    adapter.model_lock = lock = _CountingLock()
+    results: dict[str, object] = {}
+
+    def run(name, fn):
+        thread = threading.Thread(target=lambda: results.__setitem__(name, fn()))
+        thread.start()
+        return thread
+
+    for address in _start_rest(adapter):
+        for stub in _start_grpc(adapter):
+            first = run('rest_1', lambda: _request(address, 'POST', '/v1/predict_sequence',
+                                                   _predict_body())[0])
+            assert runtime.in_pass.wait(timeout=10)
+            second = run('grpc', lambda: len(list(stub.PredictSequence(
+                iter([_predict_request()])))))
+            third = run('rest_2', lambda: _request(address, 'POST', '/v1/predict_sequence',
+                                                   _predict_body())[0])
+            try:
+                # Both later requests wait at the lock while the first pass runs.
+                assert _wait_for(lambda: lock.waiting == 2), lock.waiting
+                assert runtime.passes == 1
+
+                # Metadata answers without the lock, on both transports.
+                status, payload = _request(address, 'GET', '/v1/output_metadata')
+                assert status == 200 and payload['metadata']
+                responses = list(stub.GetMetadata(dna_model_service_pb2.MetadataRequest(
+                    organism=dna_model_pb2.ORGANISM_HOMO_SAPIENS)))
+                assert responses[0].output_metadata
+                assert lock.waiting == 2 and runtime.passes == 1
+            finally:
+                runtime.release.set()
+                for thread in (first, second, third):
+                    thread.join(timeout=10)
+            assert results == {'rest_1': 200, 'grpc': 1, 'rest_2': 200}
+            assert runtime.passes == 3
+            assert runtime.max_active == 1

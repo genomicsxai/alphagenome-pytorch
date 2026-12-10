@@ -827,12 +827,15 @@ picks one by ``model_version``.
 - ``VERSION=PATH`` weights serve base networks only: ``--checkpoint`` and
   ``--adapter-catalog`` still take one plain ``--weights PATH``.
 - One labelled network, such as ``--weights FOLD_1=PATH``, declares its
-  version. Requests for another version fail. Like any labelled set, it runs
-  one model call at a time.
+  version. Requests for another version fail.
 - With one plain ``--weights PATH`` (also with ``--checkpoint`` or
   ``--adapter-catalog``), the server does not know its version.
   A request that names a ``model_version`` fails (gRPC ``INVALID_ARGUMENT``,
   REST 400). Requests without one work as before.
+- Every ``agt serve`` process runs one model call at a time, with any
+  ``--weights`` form. The REST and gRPC servers share the lock, so concurrent
+  requests wait instead of adding their activations on one GPU. Metadata
+  requests do not wait.
 
 See :doc:`/serving/grpc` and :doc:`/serving/rest` for how requests choose a
 version.

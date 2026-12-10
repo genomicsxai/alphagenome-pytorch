@@ -172,7 +172,9 @@ an empty one. The server uses it to pick the network:
 - The server loads a version the first time a request asks for it. That
   request waits for the load. ``--resident N`` caps how many networks stay
   loaded.
-- The server runs one model call at a time. Other requests wait.
+- The server runs one model call at a time, with or without versions, and
+  shares the lock with the REST server. Other requests wait. ``GetMetadata``
+  does not wait.
 - If a network fails to load on first use, the request returns ``INTERNAL``.
   The server log has the cause.
 

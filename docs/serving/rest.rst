@@ -138,7 +138,9 @@ the load.
 for every version, so this route loads no network. An optional
 ``model_version`` query parameter is checked like a body field.
 
-The server runs one model call at a time. Other requests wait.
+The server runs one model call at a time, with or without versions, and
+shares the lock with the gRPC server. Other requests wait. Metadata routes
+do not wait.
 
 ``/v1/score_ism_variants`` — In-Silico Mutagenesis Scoring
 ----------------------------------------------------------

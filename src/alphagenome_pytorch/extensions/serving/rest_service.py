@@ -444,14 +444,17 @@ class _ServingHandler(BaseHTTPRequestHandler):
         body: dict[str, Any] | None = None,
         scoped_model_id: str | None = None,
         model_version: str | None = None,
+        *,
+        metadata: bool = False,
     ):
-        """Yield the per-request adapter, holding the router or pool lock.
+        """Yield the per-request adapter, holding the router, pool or model lock.
 
         The lock is held for the whole ``with`` body so the shared base model
-        cannot be re-swapped (catalog mode) and no network loads or unloads
-        (version pool) while this request runs its model call. Singleton mode
-        needs no lock. Raises on ambiguity / unknown id / URL-vs-body mismatch
-        (surfaced by ``_write_router_error``).
+        cannot be re-swapped (catalog mode), no network loads or unloads
+        (version pool), and no other model call runs (singleton mode, under
+        the adapter's ``model_lock``, which the gRPC server shares). With
+        ``metadata=True`` singleton mode takes no lock. Raises on ambiguity /
+        unknown id / URL-vs-body mismatch (surfaced by ``_write_router_error``).
         """
         if self.versions is not None:
             if scoped_model_id or (body or {}).get('model_id'):
@@ -463,8 +466,12 @@ class _ServingHandler(BaseHTTPRequestHandler):
             with self.versions.acquire(version) as adapter:
                 yield adapter
             return
-        if self.router is None:
-            yield self.adapter  # singleton mode
+        if self.router is None:  # singleton mode
+            if metadata:
+                yield self.adapter
+                return
+            with self.adapter.model_lock:
+                yield self.adapter
             return
         body_id = (body or {}).get('model_id')
         if scoped_model_id and body_id and scoped_model_id != body_id:
@@ -519,7 +526,7 @@ class _ServingHandler(BaseHTTPRequestHandler):
             if scoped_id is not None and rest == '/metadata':
                 organism = self._parse_query_value('organism')
                 self._resolve_model_version(self._parse_query_value('model_version'))
-                with self._acquire_adapter(scoped_model_id=scoped_id) as adapter:
+                with self._acquire_adapter(scoped_model_id=scoped_id, metadata=True) as adapter:
                     metadata = adapter.output_metadata(organism=organism)
                 self._write_json({'metadata': _serialize_output_metadata(metadata)})
                 return
@@ -545,7 +552,7 @@ class _ServingHandler(BaseHTTPRequestHandler):
             if path.startswith('/v1/output_metadata'):
                 organism = self._parse_query_value('organism')
                 self._resolve_model_version(self._parse_query_value('model_version'))
-                with self._acquire_adapter() as adapter:
+                with self._acquire_adapter(metadata=True) as adapter:
                     metadata = adapter.output_metadata(organism=organism)
                 self._write_json({'metadata': _serialize_output_metadata(metadata)})
                 return
