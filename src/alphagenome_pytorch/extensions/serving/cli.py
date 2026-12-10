@@ -300,11 +300,13 @@ def _build_checkpoint_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
 
 
 def _load_base_model(weights_path: str, device: str) -> torch.nn.Module:
-    """Load one pretrained AlphaGenome network onto ``device``."""
+    """Load one pretrained AlphaGenome network onto ``device``.
+
+    Reads ``.safetensors`` with safetensors and other files with
+    ``torch.load``, like the catalog base loader.
+    """
     model = AlphaGenome(num_organisms=2)
-    state_dict = torch.load(weights_path, map_location=device, weights_only=True)
-    model.load_state_dict(state_dict, strict=False)
-    del state_dict
+    _load_catalog_base_weights(model, weights_path)
     model.to(device)
     model.eval()
     return model

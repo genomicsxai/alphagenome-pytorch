@@ -838,3 +838,30 @@ def test_rest_plain_server_rejects_explicit_version(monkeypatch):
         assert status == 400
         status, _ = _request(address, 'GET', '/v1/output_metadata')
         assert status == 200
+
+
+# ---------------------------------------------------------------------------
+# Base weights file formats
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('suffix', ['.safetensors', '.pth'])
+def test_load_base_model_reads_safetensors_and_pth(tmp_path, suffix):
+    """``--weights VERSION=x.safetensors`` must not depend on torch.load."""
+    from alphagenome_pytorch.extensions.serving import cli as serve_cli
+
+    source = nn.Linear(2, 2)
+    path = tmp_path / f'model{suffix}'
+    if suffix == '.safetensors':
+        from safetensors.torch import save_file
+
+        save_file(source.state_dict(), str(path))
+    else:
+        torch.save(source.state_dict(), path)
+
+    with patch.object(serve_cli, 'AlphaGenome', lambda num_organisms: nn.Linear(2, 2)):
+        model = serve_cli._load_base_model(str(path), 'cpu')
+
+    assert torch.equal(model.weight, source.weight)
+    assert torch.equal(model.bias, source.bias)
+    assert not model.training
