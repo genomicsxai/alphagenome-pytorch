@@ -774,12 +774,23 @@ Requires: ``pip install alphagenome-pytorch[serving]``
        --fasta hg38.fa \
        --rest-port 8080
 
+   # Several model versions from one process; each request picks one
+   agt serve \
+       --weights ALL_FOLDS=model_all_folds.safetensors \
+       --weights FOLD_0=model_fold_0.safetensors \
+       --weights FOLD_1=model_fold_1.safetensors \
+       --fasta hg38.fa \
+       --rest-port 8080
+
 Common options:
 
 ========================== ==========================================================
 Flag                       Meaning
 ========================== ==========================================================
-``--weights PATH``         PyTorch weights file.
+``--weights [V=]PATH``     PyTorch weights file. Repeat as ``VERSION=PATH`` to serve
+                           several model versions (see below).
+``--resident N``           With ``VERSION=PATH`` weights: keep at most ``N`` networks
+                           loaded (default: all that were asked for).
 ``--fasta PATH``           Reference FASTA file.
 ``--gtf PATH``             Optional gene annotations for gene-centric scoring.
 ``--polya PATH``           Optional polyA annotations.
@@ -787,9 +798,47 @@ Flag                       Meaning
 ``--host HOST``            Bind host (default: ``127.0.0.1``).
 ``--grpc-port N``          gRPC port (default: ``50051``).
 ``--disable-grpc``         Disable gRPC serving.
+``--grpc-tls-cert PEM``    Certificate chain. With ``--grpc-tls-key``, gRPC serves TLS.
+``--grpc-tls-key PEM``     Private key for ``--grpc-tls-cert``.
 ``--rest-port N``          Enable REST serving on this port.
 ``--device STR``           Torch device (default: ``cpu``).
 ========================== ==========================================================
+
+Serving several model versions:
+
+AlphaGenome 1 has five networks, named as the official client names them:
+``ALL_FOLDS`` (the distilled model) and ``FOLD_0`` to ``FOLD_3`` (each trained
+with that fold held out). Give each one you want to serve as
+``--weights VERSION=PATH``. One process then serves them all, and each request
+picks one by ``model_version``.
+
+- The default version is ``ALL_FOLDS`` if served, else the first one given. A
+  request without ``model_version`` gets the default.
+- The default network loads at startup. Each other network loads the first
+  time a request asks for it, then stays loaded. ``--resident N`` keeps at most
+  ``N`` loaded and unloads the least recently used one first.
+- The networks share the FASTA, track metadata, annotations and scorer
+  settings. Each network adds about 1.7 GiB on the device: 450 M parameters,
+  held in float32 (the weights files are about half that size).
+- The process runs one model call at a time, so a load or an unload never
+  overlaps a running pass.
+- Version names are case-insensitive. A file whose name looks like
+  ``NAME=...`` needs a path prefix, such as ``./NAME=....pth``.
+- ``VERSION=PATH`` weights serve base networks only: ``--checkpoint`` and
+  ``--adapter-catalog`` still take one plain ``--weights PATH``.
+- One labelled network, such as ``--weights FOLD_1=PATH``, declares its
+  version. Requests for another version fail.
+- With one plain ``--weights PATH`` (also with ``--checkpoint`` or
+  ``--adapter-catalog``), the server does not know its version.
+  A request that names a ``model_version`` fails (gRPC ``INVALID_ARGUMENT``,
+  REST 400). Requests without one work as before.
+- Every ``agt serve`` process runs one model call at a time, with any
+  ``--weights`` form. The REST and gRPC servers share the lock, so concurrent
+  requests wait instead of adding their activations on one GPU. Metadata
+  requests do not wait.
+
+See :doc:`/serving/grpc` and :doc:`/serving/rest` for how requests choose a
+version.
 
 Serving fine-tuned models and adapter bundles:
 

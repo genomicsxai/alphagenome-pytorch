@@ -9,6 +9,7 @@ containers. Variant scoring lives in ``scorer.py``.
 from __future__ import annotations
 
 import dataclasses
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -314,6 +315,14 @@ class LocalDnaModelAdapter:
     This class mirrors the notebook-critical subset of the AlphaGenome API:
     `predict_sequence`, `predict_interval`, `predict_variant`, and
     `output_metadata`.
+
+    ``model_lock`` serializes model calls when this adapter is served on its
+    own (one plain ``--weights PATH`` or ``--checkpoint``). The REST and gRPC
+    servers of one process share the adapter, so they share the lock, and
+    each holds it across the model call only. Concurrent requests then run
+    one pass at a time instead of stacking their activations on one GPU.
+    Metadata calls do not take it. A version pool and the catalog router have
+    their own lock and do not use this one.
     """
 
     def __init__(
@@ -324,6 +333,7 @@ class LocalDnaModelAdapter:
     ):
         self.runtime = runtime
         self.scorer = scorer
+        self.model_lock = threading.RLock()
 
     def predict_sequence(
         self,

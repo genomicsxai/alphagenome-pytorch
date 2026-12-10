@@ -23,6 +23,7 @@ from alphagenome.models import dna_output
 from alphagenome_pytorch.variant_scoring.types import OutputType as PTOutputType
 
 from .adapter import LocalDnaModelAdapter, _OFFICIAL_TO_PT_OUTPUT, _normalize_output_type
+from .versions import ModelVersionLoadError, reject_undeclared_model_version
 from alphagenome_pytorch.extensions.attribution import UnsupportedMethodError
 
 # NOTE: variant-scoring scorer classes (``CenterMaskScorer`` etc.) and
@@ -393,11 +394,21 @@ def _serialize_attribution(result: 'AttributionResult') -> dict[str, Any]:
     return payload
 
 
+#: POST routes that ``_ServingHandler._run_post_route`` handles.
+_POST_ROUTES = frozenset({
+    '/predict_sequence', '/predict_interval', '/predict_variant',
+    '/score_variant', '/score_variants', '/score_ism_variants',
+    '/explain_interval',
+})
+
+
 class _ServingHandler(BaseHTTPRequestHandler):
-    # Either ``adapter`` (singleton mode) or ``router`` (catalog mode) is set
-    # on the subclass produced by ``_make_handler``.
+    # Exactly one of ``adapter`` (singleton mode), ``versions`` (a
+    # ``ModelVersionPool``) or ``router`` (catalog mode) is set on the
+    # subclass produced by ``_make_handler``.
     adapter: LocalDnaModelAdapter | None = None
     router: Any | None = None
+    versions: Any | None = None
 
     def _read_json(self) -> dict[str, Any]:
         content_length = int(self.headers.get('Content-Length', '0'))
@@ -414,21 +425,53 @@ class _ServingHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def _resolve_model_version(self, requested: Any) -> str | None:
+        """The served version a request asks for, or ``None`` without a pool.
+
+        Raises ``UnknownModelVersionError`` (a 400) for a version that is not
+        served. Without a pool (singleton and catalog modes), the server does
+        not know its version: an absent or empty ``model_version`` passes and
+        any other value is a 400.
+        """
+        if self.versions is None:
+            reject_undeclared_model_version(requested)
+            return None
+        return self.versions.resolve(requested)
+
     @contextlib.contextmanager
     def _acquire_adapter(
         self,
         body: dict[str, Any] | None = None,
         scoped_model_id: str | None = None,
+        model_version: str | None = None,
+        *,
+        metadata: bool = False,
     ):
-        """Yield the per-request adapter, holding the router lock in catalog mode.
+        """Yield the per-request adapter, holding the router, pool or model lock.
 
         The lock is held for the whole ``with`` body so the shared base model
-        cannot be re-swapped by a concurrent request while this one runs its
-        model call. Singleton mode needs no lock. Raises on ambiguity / unknown
-        id / URL-vs-body mismatch (surfaced by ``_write_router_error``).
+        cannot be re-swapped (catalog mode), no network loads or unloads
+        (version pool), and no other model call runs (singleton mode, under
+        the adapter's ``model_lock``, which the gRPC server shares). With
+        ``metadata=True`` singleton mode takes no lock. Raises on ambiguity /
+        unknown id / URL-vs-body mismatch (surfaced by ``_write_router_error``).
         """
-        if self.router is None:
-            yield self.adapter  # singleton mode
+        if self.versions is not None:
+            if scoped_model_id or (body or {}).get('model_id'):
+                raise ValueError(
+                    'This server picks a base network by "model_version", not '
+                    f'model_id. Served: {", ".join(self.versions.versions)}.'
+                )
+            version = model_version or self.versions.default_version
+            with self.versions.acquire(version) as adapter:
+                yield adapter
+            return
+        if self.router is None:  # singleton mode
+            if metadata:
+                yield self.adapter
+                return
+            with self.adapter.model_lock:
+                yield self.adapter
             return
         body_id = (body or {}).get('model_id')
         if scoped_model_id and body_id and scoped_model_id != body_id:
@@ -465,7 +508,12 @@ class _ServingHandler(BaseHTTPRequestHandler):
             path = self.path.split('?', 1)[0]
 
             if path == '/v1/models':
-                if self.router is None:
+                if self.versions is not None:
+                    self._write_json({
+                        'models': self.versions.list_models(),
+                        'default_model_version': self.versions.default_version,
+                    })
+                elif self.router is None:
                     # Singleton mode: surface the implicit single model.
                     self._write_json({'models': [{
                         'id': 'default', 'kind': 'singleton', 'label': None,
@@ -477,14 +525,34 @@ class _ServingHandler(BaseHTTPRequestHandler):
             scoped_id, rest = self._scoped_model_id(path)
             if scoped_id is not None and rest == '/metadata':
                 organism = self._parse_query_value('organism')
-                with self._acquire_adapter(scoped_model_id=scoped_id) as adapter:
+                self._resolve_model_version(self._parse_query_value('model_version'))
+                with self._acquire_adapter(scoped_model_id=scoped_id, metadata=True) as adapter:
                     metadata = adapter.output_metadata(organism=organism)
                 self._write_json({'metadata': _serialize_output_metadata(metadata)})
                 return
 
+            if path.startswith('/v1/output_metadata') and self.versions is not None:
+                # Track metadata is the same for every version: no network,
+                # no lock. A model_version query parameter is still checked.
+                organism = self._parse_query_value('organism')
+                version = self._resolve_model_version(
+                    self._parse_query_value('model_version')
+                )
+                metadata = self.versions.metadata_adapter().output_metadata(
+                    organism=organism
+                )
+                self._write_json({
+                    'metadata': _serialize_output_metadata(metadata),
+                    'model_version': version,
+                    'model_versions': self.versions.versions,
+                    'default_model_version': self.versions.default_version,
+                })
+                return
+
             if path.startswith('/v1/output_metadata'):
                 organism = self._parse_query_value('organism')
-                with self._acquire_adapter() as adapter:
+                self._resolve_model_version(self._parse_query_value('model_version'))
+                with self._acquire_adapter(metadata=True) as adapter:
                     metadata = adapter.output_metadata(organism=organism)
                 self._write_json({'metadata': _serialize_output_metadata(metadata)})
                 return
@@ -498,14 +566,24 @@ class _ServingHandler(BaseHTTPRequestHandler):
             path = self.path.split('?', 1)[0]
 
             scoped_id, route = self._scoped_model_id(path)
+            if route not in _POST_ROUTES:
+                # Answer before the lock, so an unknown route loads no network.
+                self._write_json({'error': 'Not found'}, status=HTTPStatus.NOT_FOUND)
+                return
+            version = self._resolve_model_version(body.get('model_version'))
             # Hold the router lock only across resolve + adapter swap + the model
             # call. `_run_post_route` returns a builder that serializes the
             # (already-materialized) result; it is invoked *after* the lock is
             # released so a slow client cannot hold the single catalog slot
             # through serialization/socket write.
-            with self._acquire_adapter(body=body, scoped_model_id=scoped_id) as adapter:
+            with self._acquire_adapter(
+                body=body, scoped_model_id=scoped_id, model_version=version,
+            ) as adapter:
                 build_payload, status = self._run_post_route(adapter, route, body)
-            self._write_json(build_payload(), status=status)
+            payload = build_payload()
+            if version is not None and status == HTTPStatus.OK:
+                payload['model_version'] = version
+            self._write_json(payload, status=status)
         except NotImplementedError as exc:
             self._write_json({'error': str(exc)}, status=HTTPStatus.NOT_IMPLEMENTED)
         except Exception as exc:
@@ -632,6 +710,9 @@ class _ServingHandler(BaseHTTPRequestHandler):
             self._write_json({'error': f'Unknown model_id: {exc.args[0]!r}'},
                              status=HTTPStatus.NOT_FOUND)
             return
+        if isinstance(exc, ModelVersionLoadError):
+            self._write_json({'error': str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
         self._write_json({'error': str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
@@ -649,17 +730,21 @@ class _ServingHandler(BaseHTTPRequestHandler):
 
 
 def _make_handler(target: Any):
-    """Build a handler subclass bound to either a singleton adapter or a router."""
+    """Build a handler subclass bound to a singleton adapter, a version pool or a router."""
     from alphagenome_pytorch.extensions.serving.router import ServedModelRouter
+    from alphagenome_pytorch.extensions.serving.versions import ModelVersionPool
 
     class Handler(_ServingHandler):
         pass
 
+    Handler.router = None
+    Handler.versions = None
+    Handler.adapter = None
     if isinstance(target, ServedModelRouter):
         Handler.router = target
-        Handler.adapter = None
+    elif isinstance(target, ModelVersionPool):
+        Handler.versions = target
     else:
-        Handler.router = None
         Handler.adapter = target
     return Handler
 
@@ -672,7 +757,8 @@ def serve_rest(
     wait: bool = True,
 ) -> ThreadingHTTPServer:
     """Start a local REST server. ``target`` may be a :class:`LocalDnaModelAdapter`
-    (singleton) or a :class:`ServedModelRouter` (catalog mode)."""
+    (singleton), a :class:`ModelVersionPool` (requests pick a base network by
+    ``model_version``) or a :class:`ServedModelRouter` (catalog mode)."""
     server = ThreadingHTTPServer((host, port), _make_handler(target))
     bound_host, bound_port = server.server_address
     LOGGER.info('Local REST serving started at http://%s:%d', bound_host, bound_port)

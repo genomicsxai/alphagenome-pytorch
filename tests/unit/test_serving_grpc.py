@@ -11,10 +11,10 @@ from alphagenome.models import dna_output
 from alphagenome.protos import dna_model_pb2, dna_model_service_pb2, dna_model_service_pb2_grpc
 
 from alphagenome_pytorch.extensions.serving.adapter import LocalDnaModelAdapter, SEQUENCE_LENGTH_16KB
-from alphagenome_pytorch.extensions.serving.grpc_service import LocalDnaModelService
+from alphagenome_pytorch.extensions.serving.grpc_service import LocalDnaModelService, serve_grpc
 from alphagenome_pytorch.extensions.serving.scorer import VariantScorer
 
-from .serving_fakes import FakeAnndataModule, FakeRuntime, FakeScoringModel
+from .serving_fakes import FakeAnndataModule, FakeRuntime, FakeScoringModel, self_signed_pem
 
 
 def _start_grpc(adapter):
@@ -185,3 +185,32 @@ def test_organism_or_none_maps_unspecified_to_none():
         _organism_or_none(dna_model_pb2.ORGANISM_HOMO_SAPIENS)
         == dna_model_pb2.ORGANISM_HOMO_SAPIENS
     )
+
+
+def test_serve_grpc_tls_round_trip(tmp_path):
+    """With ``tls``, a client that trusts the certificate gets predictions and
+    a plaintext client cannot connect."""
+    import socket
+
+    cert, key = self_signed_pem(tmp_path)
+    with socket.socket() as probe:  # serve_grpc does not return its port
+        probe.bind(('127.0.0.1', 0))
+        port = probe.getsockname()[1]
+    server = serve_grpc(
+        LocalDnaModelAdapter(FakeRuntime()), host='127.0.0.1', port=port,
+        wait=False, tls=(key.read_bytes(), cert.read_bytes()),
+    )
+    try:
+        credentials = grpc.ssl_channel_credentials(root_certificates=cert.read_bytes())
+        with grpc.secure_channel(f'127.0.0.1:{port}', credentials) as channel:
+            stub = dna_model_service_pb2_grpc.DnaModelServiceStub(channel)
+            responses = list(stub.PredictSequence(iter([_catalog_predict_request()])))
+        assert responses[0].WhichOneof('payload') == 'output'
+
+        with grpc.insecure_channel(f'127.0.0.1:{port}') as channel:
+            stub = dna_model_service_pb2_grpc.DnaModelServiceStub(channel)
+            with pytest.raises(grpc.RpcError) as exc_info:
+                list(stub.PredictSequence(iter([_catalog_predict_request()]), timeout=5))
+        assert exc_info.value.code() == grpc.StatusCode.UNAVAILABLE
+    finally:
+        server.stop(grace=0.0)

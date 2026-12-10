@@ -12,10 +12,20 @@ from .adapter import (
     LocalDnaModelAdapter,
 )
 from .scorer import VariantScorer
+from .versions import (
+    MODEL_VERSIONS,
+    ModelVersionLoadError,
+    ModelVersionPool,
+    UnknownModelVersionError,
+)
 
 __all__ = [
     'LocalDnaModelAdapter',
     'VariantScorer',
+    'ModelVersionPool',
+    'MODEL_VERSIONS',
+    'UnknownModelVersionError',
+    'ModelVersionLoadError',
     'SUPPORTED_SEQUENCE_LENGTHS',
     'SEQUENCE_LENGTH_16KB',
     'SEQUENCE_LENGTH_100KB',

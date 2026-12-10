@@ -8,8 +8,10 @@ user actually invokes the ``serve`` subcommand.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
+import ssl
 import time
 from pathlib import Path
 
@@ -297,16 +299,26 @@ def _build_checkpoint_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
     return LocalDnaModelAdapter(runtime, scorer=scorer)
 
 
-def _build_weights_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
-    """Construct a variant-scoring adapter from a pretrained weights file."""
-    model = AlphaGenome(num_organisms=2)
-    state_dict = torch.load(args.weights, map_location=args.device, weights_only=True)
-    model.load_state_dict(state_dict, strict=False)
-    model.to(args.device)
-    model.eval()
+def _load_base_model(weights_path: str, device: str) -> torch.nn.Module:
+    """Load one pretrained AlphaGenome network onto ``device``.
 
-    # Load track metadata via the canonical catalog path.
-    metadata_catalog = _load_metadata_catalog(args, include_bundled=True)
+    Uses :meth:`AlphaGenome.from_pretrained`: it reads ``.safetensors`` with
+    safetensors and other files with ``torch.load``, and it raises on
+    unexpected keys and on missing keys other than ``track_means``. So a
+    wrong or partial file fails here instead of serving random weights.
+    """
+    model = AlphaGenome.from_pretrained(weights_path, num_organisms=2, device=device)
+    model.eval()
+    return model
+
+
+def _weights_adapter(
+    args: argparse.Namespace,
+    weights_path: str,
+    metadata_catalog: TrackMetadataCatalog | None,
+) -> LocalDnaModelAdapter:
+    """Build a variant-scoring adapter around the network in ``weights_path``."""
+    model = _load_base_model(weights_path, args.device)
 
     # Construct the runtime directly — no VariantScoringModel bridge.
     runtime = AlphaGenomePredictionRuntime(
@@ -323,6 +335,62 @@ def _build_weights_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
         metadata_catalog=metadata_catalog,
     )
     return LocalDnaModelAdapter(runtime, scorer=scorer)
+
+
+def _build_weights_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
+    """Construct a variant-scoring adapter from a pretrained weights file."""
+    # Load track metadata via the canonical catalog path.
+    metadata_catalog = _load_metadata_catalog(args, include_bundled=True)
+    return _weights_adapter(args, args.weights, metadata_catalog)
+
+
+def _with_model(template, model):
+    """Shallow copy of a runtime or scoring model that runs ``model``.
+
+    The copy shares everything else with ``template``: the FASTA handles, the
+    track metadata, and the parsed gene and polyA annotations.
+    """
+    clone = copy.copy(template)
+    clone.model = model
+    return clone
+
+
+def _build_version_pool(args: argparse.Namespace, weights: dict[str, str]):
+    """Construct a :class:`ModelVersionPool` from labelled ``--weights``.
+
+    The default version is built exactly as single-network serving builds its
+    adapter, so its cold start does not change. Other versions load on first
+    use and reuse that adapter's FASTA, metadata, annotations and scorer
+    settings: only the network differs.
+    """
+    from .versions import ModelVersionPool, default_model_version
+
+    default = default_model_version(list(weights))
+    metadata_catalog = _load_metadata_catalog(args, include_bundled=True)
+    first = _weights_adapter(args, weights[default], metadata_catalog)
+
+    # Network-free templates. They keep the shared state alive after the
+    # default network is evicted, without keeping that network on the device.
+    runtime_template = _with_model(first.runtime, None)
+    scoring_template = _with_model(first.scorer.scoring_model, None)
+
+    def load(version: str, path: str) -> LocalDnaModelAdapter:
+        model = _load_base_model(path, args.device)
+        runtime = _with_model(runtime_template, model)
+        scoring_model = _with_model(scoring_template, model)
+        return LocalDnaModelAdapter(
+            runtime, scorer=VariantScorer(runtime, scoring_model),
+        )
+
+    return ModelVersionPool(
+        weights,
+        load,
+        default_version=default,
+        resident=getattr(args, "resident", None),
+        adapters={default: first},
+        # Output metadata reads only the runtime's catalog, never the network.
+        metadata_adapter=LocalDnaModelAdapter(runtime_template),
+    )
 
 
 def _build_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
@@ -480,6 +548,110 @@ def _build_catalog_router(args: argparse.Namespace):
     )
 
 
+def _read_grpc_tls(args: argparse.Namespace) -> tuple[bytes, bytes] | None:
+    """Read and check ``--grpc-tls-key`` and ``--grpc-tls-cert``.
+
+    Returns ``(private_key, certificate_chain)`` as PEM bytes, the order that
+    :func:`grpc.ssl_server_credentials` expects, or ``None`` without TLS.
+    Runs before the model loads, so a bad pair fails fast with a clear message.
+    """
+    cert = getattr(args, "grpc_tls_cert", None)
+    key = getattr(args, "grpc_tls_key", None)
+    if cert is None and key is None:
+        return None
+    if cert is None or key is None:
+        raise SystemExit(
+            "agt serve: give --grpc-tls-cert and --grpc-tls-key together."
+        )
+    if args.disable_grpc:
+        raise SystemExit(
+            "agt serve: --grpc-tls-cert and --grpc-tls-key need the gRPC "
+            "listener; remove --disable-grpc."
+        )
+    try:
+        # Read first: the OSError then names the missing file.
+        pem = Path(key).read_bytes(), Path(cert).read_bytes()
+        # gRPC cannot decrypt a key. An empty password makes an encrypted
+        # key fail here instead of opening an interactive prompt.
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(
+            cert, key, password=b"",
+        )
+    except (OSError, ssl.SSLError) as exc:
+        raise SystemExit(
+            "agt serve: cannot use the gRPC TLS certificate and key "
+            f"(the key must not be encrypted): {exc}"
+        ) from None
+    if not _grpc_accepts_tls(*pem):
+        raise SystemExit(
+            "agt serve: gRPC rejected the TLS certificate or key. Use an RSA "
+            "key, or an EC key with a named curve. macOS /usr/bin/openssl "
+            "(LibreSSL) writes explicit curve parameters unless you add "
+            "-pkeyopt ec_param_enc:named_curve."
+        )
+    return pem
+
+
+def _grpc_accepts_tls(private_key: bytes, certificate_chain: bytes) -> bool:
+    """Return whether gRPC itself can open a TLS port with this pair.
+
+    Python's ``ssl`` (OpenSSL) accepts some pairs that gRPC (BoringSSL)
+    rejects, such as an EC key with explicit curve parameters. Without this
+    probe, ``agt serve`` loads the model and only then fails to bind.
+    """
+    from concurrent import futures
+
+    import grpc
+
+    probe = grpc.server(futures.ThreadPoolExecutor(max_workers=1))
+    try:
+        credentials = grpc.ssl_server_credentials([(private_key, certificate_chain)])
+        # Older grpcio returns 0 on failure; newer grpcio raises RuntimeError.
+        return probe.add_secure_port("127.0.0.1:0", credentials) != 0
+    except RuntimeError:
+        return False
+    finally:
+        probe.stop(None)
+
+
+def _parse_weights_args(args: argparse.Namespace) -> dict[str, str] | None:
+    """Validate ``--weights`` and ``--resident``.
+
+    Returns ``{version: path}`` for labelled weights. For one plain path,
+    sets ``args.weights`` to that path (the single-network code paths read
+    it as a string) and returns ``None``.
+    """
+    from .versions import parse_weights
+
+    try:
+        versions = parse_weights(args.weights)
+    except ValueError as exc:
+        raise SystemExit(f"agt serve: {exc}") from None
+
+    resident = getattr(args, "resident", None)
+    if versions is None:
+        if not isinstance(args.weights, str):
+            (args.weights,) = args.weights
+        if resident is not None:
+            raise SystemExit(
+                "agt serve: --resident applies to labelled weights "
+                "(--weights VERSION=PATH)."
+            )
+        return None
+
+    if args.checkpoint or getattr(args, "adapter_catalog", None):
+        raise SystemExit(
+            "agt serve: --weights VERSION=PATH serves base networks only. "
+            "With --checkpoint or --adapter-catalog, give one plain "
+            "--weights PATH: the base the fine-tune was trained on."
+        )
+    if resident is not None and resident < 1:
+        raise SystemExit("agt serve: --resident must be at least 1.")
+    missing = [f"{v}={p}" for v, p in versions.items() if not Path(p).is_file()]
+    if missing:
+        raise SystemExit(f"agt serve: weights not found: {', '.join(missing)}")
+    return versions
+
+
 def run(args: argparse.Namespace) -> int:
     """Start the serving process based on parsed *args*."""
     logging.basicConfig(
@@ -493,7 +665,17 @@ def run(args: argparse.Namespace) -> int:
             "agt serve: --adapter-catalog and --checkpoint are mutually exclusive."
         )
 
-    if catalog_path:
+    tls = _read_grpc_tls(args)
+    versions = _parse_weights_args(args)
+
+    if versions:
+        target = _build_version_pool(args, versions)
+        LOGGER.info(
+            "Serving model versions %s (default %s; resident limit %s)",
+            ", ".join(target.versions), target.default_version,
+            target.limit if target.limit is not None else "none",
+        )
+    elif catalog_path:
         target = _build_catalog_router(args)
         LOGGER.info("Catalog mode: serving %d models", len(target.model_ids))
     else:
@@ -501,7 +683,9 @@ def run(args: argparse.Namespace) -> int:
 
     grpc_server = None
     if not args.disable_grpc:
-        grpc_server = serve_grpc(target, host=args.host, port=args.grpc_port, wait=False)
+        grpc_server = serve_grpc(
+            target, host=args.host, port=args.grpc_port, wait=False, tls=tls,
+        )
         LOGGER.info('gRPC ready at %s:%d', args.host, args.grpc_port)
 
     rest_server = None
