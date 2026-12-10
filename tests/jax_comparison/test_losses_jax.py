@@ -18,7 +18,7 @@ import jax.numpy as jnp
 @pytest.fixture
 def jax_losses():
     """Import JAX losses module."""
-    from alphagenome_research.model import losses as jax_losses
+    from alphagenome_research.v1.model import losses as jax_losses
     return jax_losses
 
 

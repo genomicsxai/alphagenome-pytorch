@@ -245,7 +245,7 @@ def test_profile_accumulator_matches_alphagenome_research_formula(script_module)
     state += script_module._pearsonr_update(x[1:], y[1:], axis=(-2, -3))
     actual = script_module._pearsonr_result(state)
 
-    # Direct NumPy transcription of alphagenome_research/evals/
+    # Direct NumPy transcription of alphagenome_research/v1/evals/
     # regression_metrics.py::_pearsonr_update/_pearsonr_result.
     axes = (0, 1)
     count = np.sum(np.ones_like(x), axis=axes, dtype=np.float32)

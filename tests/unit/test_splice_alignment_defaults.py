@@ -33,7 +33,7 @@ def test_top_k_matches_alphagenome_research():
         pytest.skip("alphagenome_research not installed")
     import jax.numpy as jnp
     import numpy as np
-    from alphagenome_research.model import splicing
+    from alphagenome_research.v1.model import splicing
 
     g = torch.Generator().manual_seed(0)
     logits = torch.randn(2, 5, 300, generator=g) * 3

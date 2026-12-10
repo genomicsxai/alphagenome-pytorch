@@ -4,10 +4,10 @@ import argparse
 import numpy as np
 import jax
 import jax.numpy as jnp
-from alphagenome_research.model import dna_model
+from alphagenome_research.v1.model import dna_model
 from alphagenome.models import dna_output
 from alphagenome.data import genome
-from alphagenome_research.io import genome as genome_io
+from alphagenome_research.common import genome as genome_io
 
 # Add src to path if needed (though usually handled by env)
 # sys.path.append(...)

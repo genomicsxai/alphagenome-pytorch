@@ -120,7 +120,7 @@ intermediates = {
 **Used for:** Converting raw model outputs to experimental data scale
 
 ```python
-# JAX: alphagenome_research.model.heads.predictions_scaling
+# JAX: alphagenome_research.v1.model.heads.predictions_scaling
 # PyTorch: alphagenome_pytorch.heads.predictions_scaling
 
 def predictions_scaling(x, track_means, resolution, apply_squashing):
@@ -146,7 +146,7 @@ def predictions_scaling(x, track_means, resolution, apply_squashing):
 **Used for:** Converting experimental targets to model prediction space for loss computation
 
 ```python
-# JAX: alphagenome_research.model.heads.targets_scaling
+# JAX: alphagenome_research.v1.model.heads.targets_scaling
 
 def targets_scaling(targets, track_means, resolution, apply_squashing):
     # Step 1: Normalize by track means
@@ -205,7 +205,7 @@ output = predictions_scaling(output, track_means, resolution, apply_squashing)
 
 ### JAX Mixed Precision Policy
 
-**Location**: `alphagenome_research.model.dna_model.py:1038`
+**Location**: `alphagenome_research.v1.model.dna_model.py:1038`
 
 ```python
 jmp_policy = jmp.get_policy('params=float32,compute=bfloat16,output=bfloat16')

@@ -41,7 +41,7 @@ jobs:
           # Install JAX dependencies
           pip install jax jaxlib dm-haiku orbax-checkpoint
           # Install alphagenome_research
-          pip install git+https://github.com/google-deepmind/alphagenome_research.git
+          pip install "git+https://github.com/google-deepmind/alphagenome_research.git@v0.4.0"
           pip install -e ".[test]"
 
       - name: Run JAX comparison tests

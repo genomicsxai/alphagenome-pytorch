@@ -58,7 +58,7 @@ def extract_jax_intermediates_float32(params, state, dna_sequence, organism_inde
     import jax
     import jax.numpy as jnp
     import haiku as hk
-    from alphagenome_research.model import model as jax_model_module
+    from alphagenome_research.v1.model import model as jax_model_module
 
     # Cast params to float32
     params_f32 = cast_params_to_float32(params)
@@ -83,8 +83,8 @@ def extract_jax_intermediates_float32(params, state, dna_sequence, organism_inde
 
         Haiku auto-deduplicates module names within a scope.
         """
-        from alphagenome_research.model import embeddings as embeddings_module
-        from alphagenome_research.model import attention as attention_module
+        from alphagenome_research.v1.model import embeddings as embeddings_module
+        from alphagenome_research.v1.model import attention as attention_module
 
         captured = {}
 

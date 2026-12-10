@@ -12,8 +12,8 @@ def jax_model(jax_checkpoint_path):
     """Load JAX AlphaGenome model."""
     import jax
     import jax.numpy as jnp
-    from alphagenome_research.model import dna_model
-    from alphagenome_research.model import heads
+    from alphagenome_research.v1.model import dna_model
+    from alphagenome_research.v1.model import heads
 
     # Monkey patch GenomeTracksHead to sanitize track means
     # PyTorch replaces NaN track means with 0.0 to avoid NaN propagation.
@@ -103,8 +103,8 @@ def run_jax_inference_with_splice_site_positions(jax_model):
     import jax.numpy as jnp
     import haiku as hk
     import jmp
-    from alphagenome_research.model import model
-    from alphagenome_research.model import splicing
+    from alphagenome_research.v1.model import model
+    from alphagenome_research.v1.model import splicing
     from .fixture_utils import jax_to_numpy
 
     jmp_policy = jmp.get_policy('params=float32,compute=float32,output=float32')
@@ -488,7 +488,7 @@ def run_jax_per_head_loss(jax_model):
     import jax.numpy as jnp
     import haiku as hk
     import jmp
-    from alphagenome_research.model import model
+    from alphagenome_research.v1.model import model
 
     jmp_policy = jmp.get_policy('params=float32,compute=float32,output=float32')
 

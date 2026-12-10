@@ -37,7 +37,7 @@ def _apply_rope_inplace(x, cos_theta, sin_theta):
 def apply_rope(x, positions=None, max_position=_MAX_RELATIVE_DISTANCE, inplace=False):
     """Applies Rotary Position Embeddings to the input tensor.
 
-    Matches JAX: alphagenome_research.model.attention.apply_rope
+    Matches JAX: alphagenome_research.v1.model.attention.apply_rope
 
     Frequencies are constructed in float32, then cast to the actual input
     dtype for angles and rotations, matching the compiled JAX reference.
@@ -115,7 +115,7 @@ def _shift(x, query_length, key_length):
 def _central_mask_features(distances, feature_size, seq_length):
     """Positional features using exponentially-spaced central mask.
 
-    Matches JAX: alphagenome_research.model.attention._central_mask_features
+    Matches JAX: alphagenome_research.v1.model.attention._central_mask_features
 
     JAX formula:
         center_widths = jnp.arange(feature_size) + jnp.geomspace(
@@ -148,7 +148,7 @@ def _central_mask_features(distances, feature_size, seq_length):
 class MHABlock(nn.Module):
     """Multi-Head Attention block.
 
-    Matches JAX: alphagenome_research.model.attention.MHABlock
+    Matches JAX: alphagenome_research.v1.model.attention.MHABlock
 
     JAX uses precision=BF16_BF16_F32 for attention, meaning:
     - Inputs in bfloat16
@@ -321,7 +321,7 @@ class SequenceToPairBlock(nn.Module):
 class RowAttentionBlock(nn.Module):
     """Self-attention block applied along rows of pairwise representations.
 
-    Matches JAX: alphagenome_research.model.attention.RowAttentionBlock
+    Matches JAX: alphagenome_research.v1.model.attention.RowAttentionBlock
 
     JAX uses precision=BF16_BF16_F32 for einsum operations.
     """

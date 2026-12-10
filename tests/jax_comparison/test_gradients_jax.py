@@ -26,7 +26,7 @@ def jax_losses():
     """Load JAX loss functions."""
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
-    from alphagenome_research.model import losses as jax_losses_module
+    from alphagenome_research.v1.model import losses as jax_losses_module
     return jax_losses_module
 
 

@@ -20,7 +20,7 @@ class TestPureFunctions:
     def test_gelu(self):
         """Compare GELU activation: JAX vs PyTorch."""
         import jax.numpy as jnp
-        from alphagenome_research.model import layers as jax_layers
+        from alphagenome_research.v1.model import layers as jax_layers
         from alphagenome_pytorch import layers as pt_layers
 
         np.random.seed(42)
@@ -37,7 +37,7 @@ class TestPureFunctions:
     def test_apply_rope(self):
         """Compare Rotary Position Embeddings: JAX vs PyTorch."""
         import jax.numpy as jnp
-        from alphagenome_research.model import attention as jax_attention
+        from alphagenome_research.v1.model import attention as jax_attention
         from alphagenome_pytorch import attention as pt_attention
 
         np.random.seed(42)
@@ -53,7 +53,7 @@ class TestPureFunctions:
     def test_shift(self):
         """Compare _shift operation (exact rearrangement)."""
         import jax.numpy as jnp
-        from alphagenome_research.model import attention as jax_attention
+        from alphagenome_research.v1.model import attention as jax_attention
         from alphagenome_pytorch import attention as pt_attention
 
         np.random.seed(42)
@@ -70,7 +70,7 @@ class TestPureFunctions:
     def test_central_mask_features(self):
         """Compare _central_mask_features."""
         import jax.numpy as jnp
-        from alphagenome_research.model import attention as jax_attention
+        from alphagenome_research.v1.model import attention as jax_attention
         from alphagenome_pytorch import attention as pt_attention
 
         distances_np = np.abs(np.arange(-64, 64)).astype(np.float32)
@@ -164,7 +164,7 @@ class TestNormalizationLayers:
         """Test RMS LayerNorm (without centering)."""
         import jax.numpy as jnp
         import haiku as hk
-        from alphagenome_research.model import layers as jax_layers
+        from alphagenome_research.v1.model import layers as jax_layers
         from alphagenome_pytorch import layers as pt_layers
 
         np.random.seed(42)
@@ -193,7 +193,7 @@ class TestUtilityFunctions:
 
     def test_generate_splice_site_positions(self):
         """Test the splice site filtering method."""
-        from alphagenome_research.model.splicing import generate_splice_site_positions as jax_generate_splice_site_positions
+        from alphagenome_research.v1.model.splicing import generate_splice_site_positions as jax_generate_splice_site_positions
         from alphagenome_pytorch.utils.splicing import generate_splice_site_positions as pt_generate_splice_site_positions
         import jax.numpy as jnp
         import numpy as np

@@ -10,8 +10,8 @@ import torch
 import numpy as np
 
 from alphagenome.models import dna_output
-from alphagenome_research.model import dna_model
-from alphagenome_research.model.metadata import metadata as metadata_module
+from alphagenome_research.v1.model import dna_model
+from alphagenome_research.v1.model.metadata import metadata as metadata_module
 
 
 # Head configurations matching JAX heads.py

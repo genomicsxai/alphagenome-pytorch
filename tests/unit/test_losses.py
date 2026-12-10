@@ -605,7 +605,7 @@ class TestGoldenValues:
 
 def test_cross_entropy_loss_matches_alphagenome_research():
     """Exact against the JAX reference on random masked counts."""
-    jax_losses = pytest.importorskip("alphagenome_research.model.losses")
+    jax_losses = pytest.importorskip("alphagenome_research.v1.model.losses")
     jnp = pytest.importorskip("jax.numpy")
     rng = torch.Generator().manual_seed(0)
     y_true = torch.poisson(torch.full((2, 5, 7), 2.0), generator=rng)

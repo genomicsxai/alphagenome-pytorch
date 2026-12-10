@@ -101,7 +101,7 @@ def collate_genomic(
     return sequences, targets_dict
 
 
-# alphagenome_research.model.model.DEFAULT_NUM_SPLICE_SITES / DEFAULT_SPLICE_SITE_THRESHOLD
+# alphagenome_research.v1.model.model.DEFAULT_NUM_SPLICE_SITES / DEFAULT_SPLICE_SITE_THRESHOLD
 DEFAULT_JUNCTION_TOP_K = 512
 DEFAULT_SPLICE_SITE_THRESHOLD = 0.1
 
@@ -113,7 +113,7 @@ def _top_k_positions_from_logits(
 ) -> torch.Tensor:
     """Derive splice-site positions from classification head logits via top-k selection.
 
-    Mirrors ``alphagenome_research.model.splicing._top_k_splice_sites``: top-k is
+    Mirrors ``alphagenome_research.v1.model.splicing._top_k_splice_sites``: top-k is
     taken over the softmax *probabilities* (not raw logits) of each role
     channel, sites with probability below ``threshold`` are dropped, and the
     remaining positions are sorted ascending with ``-1`` padding at the end.
@@ -443,7 +443,7 @@ def _compute_junction_loss(pos_pred, pos_target, pos_donor_pos, pos_accept_pos,
     then neg) into one [B, D, A, 2*n_s] tensor before the CE/Poisson calls --
     NOT computed as two separate per-strand calls and summed. This matters
     because cross_entropy_loss/poisson_loss end in a *global* masked mean
-    (alphagenome_research.model.losses.safe_masked_mean: sum over every
+    (alphagenome_research.v1.model.losses.safe_masked_mean: sum over every
     unmasked element, including the channel axis, divided by the unmasked
     count) -- the same reduction the real JAX head applies to its own
     [B, D, A, 2*num_tissues] tensor (both strands' channels together, in one

@@ -6,7 +6,7 @@ from . import layers
 class OutputEmbedder(nn.Module):
     """Output embedder using Conv1d for NCL format (B, C, S).
 
-    Matches JAX `alphagenome_research.model.embeddings.OutputEmbedder`.
+    Matches JAX `alphagenome_research.v1.model.embeddings.OutputEmbedder`.
 
     Logic:
     1. Conv1d projection to output channels.

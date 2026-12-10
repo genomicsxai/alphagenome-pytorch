@@ -25,8 +25,8 @@ from pathlib import Path
 import pandas as pd
 
 from alphagenome.models import dna_output
-from alphagenome_research.model import dna_model
-from alphagenome_research.model.metadata import metadata as metadata_module
+from alphagenome_research.v1.model import dna_model
+from alphagenome_research.v1.model.metadata import metadata as metadata_module
 
 
 # Head configurations matching JAX heads.py and extract_track_means.py

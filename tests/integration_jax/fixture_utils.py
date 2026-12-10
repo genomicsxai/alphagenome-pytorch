@@ -32,7 +32,7 @@ def create_jax_forward_fn(jax_model, use_float32: bool = True):
     """
     import haiku as hk
     import jmp
-    from alphagenome_research.model import model
+    from alphagenome_research.v1.model import model
 
     # Use float32 compute to match PyTorch and eliminate precision noise
     # Original JAX uses bfloat16, which causes ~2-3% differences
@@ -70,7 +70,7 @@ def create_jax_loss_fn(jax_model, loss_type: str = 'combined', use_float32: bool
     import jax.numpy as jnp
     import haiku as hk
     import jmp
-    from alphagenome_research.model import model
+    from alphagenome_research.v1.model import model
 
     if use_float32:
         jmp_policy = jmp.get_policy('params=float32,compute=float32,output=float32')
@@ -123,7 +123,7 @@ def create_jax_loss_fn(jax_model, loss_type: str = 'combined', use_float32: bool
             (predictions, _), _ = _forward.apply(
                 params, state, None, dna_sequence, organism_index
             )
-            from alphagenome_research.losses import poisson_multinomial_loss
+            from alphagenome_research.v1.model.losses import poisson_multinomial_loss
 
             loss = jnp.array(0.0)
 

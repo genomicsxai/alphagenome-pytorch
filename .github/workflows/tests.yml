@@ -36,7 +36,7 @@ jobs:
           # Install CPU-only PyTorch to avoid downloading CUDA/NVIDIA drivers
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           # Install alphagenome_research
-          pip install git+https://github.com/google-deepmind/alphagenome_research.git
+          pip install "git+https://github.com/google-deepmind/alphagenome_research.git@v0.4.0"
           pip install -e ".[test]"
 
       - name: Run unit tests
