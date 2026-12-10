@@ -514,7 +514,36 @@ def _read_grpc_tls(args: argparse.Namespace) -> tuple[bytes, bytes] | None:
             "agt serve: cannot use the gRPC TLS certificate and key "
             f"(the key must not be encrypted): {exc}"
         ) from None
+    if not _grpc_accepts_tls(*pem):
+        raise SystemExit(
+            "agt serve: gRPC rejected the TLS certificate or key. Use an RSA "
+            "key, or an EC key with a named curve. macOS /usr/bin/openssl "
+            "(LibreSSL) writes explicit curve parameters unless you add "
+            "-pkeyopt ec_param_enc:named_curve."
+        )
     return pem
+
+
+def _grpc_accepts_tls(private_key: bytes, certificate_chain: bytes) -> bool:
+    """Return whether gRPC itself can open a TLS port with this pair.
+
+    Python's ``ssl`` (OpenSSL) accepts some pairs that gRPC (BoringSSL)
+    rejects, such as an EC key with explicit curve parameters. Without this
+    probe, ``agt serve`` loads the model and only then fails to bind.
+    """
+    from concurrent import futures
+
+    import grpc
+
+    probe = grpc.server(futures.ThreadPoolExecutor(max_workers=1))
+    try:
+        credentials = grpc.ssl_server_credentials([(private_key, certificate_chain)])
+        # Older grpcio returns 0 on failure; newer grpcio raises RuntimeError.
+        return probe.add_secure_port("127.0.0.1:0", credentials) != 0
+    except RuntimeError:
+        return False
+    finally:
+        probe.stop(None)
 
 
 def run(args: argparse.Namespace) -> int:

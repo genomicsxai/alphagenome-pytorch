@@ -296,6 +296,31 @@ def test_tls_argument_errors_exit_before_model_load(tmp_path, change, message):
             run(args)
 
 
+def test_tls_pair_that_grpc_rejects_exits_before_model_load(tmp_path):
+    """Python ssl accepts explicit EC curve parameters; gRPC does not."""
+    import ssl
+    import subprocess
+
+    try:
+        explicit = tmp_path / 'explicit'
+        explicit.mkdir()
+        cert, key = self_signed_pem(explicit, curve_encoding='explicit')
+    except subprocess.CalledProcessError:
+        pytest.skip('openssl cannot write explicit EC curve parameters')
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(cert, key)
+    except ssl.SSLError:
+        pytest.skip('this ssl build already rejects explicit curve parameters')
+    args, _, _ = _tls_args(tmp_path)
+    args.grpc_tls_cert, args.grpc_tls_key = cert, key
+    with patch(
+        'alphagenome_pytorch.extensions.serving.cli._build_adapter',
+        side_effect=AssertionError('model built'),
+    ):
+        with pytest.raises(SystemExit, match='named curve'):
+            run(args)
+
+
 def test_tls_credentials_reach_serve_grpc(tmp_path):
     """A valid pair reaches ``serve_grpc`` as (private key, certificate) bytes."""
     args, cert, key = _tls_args(tmp_path)

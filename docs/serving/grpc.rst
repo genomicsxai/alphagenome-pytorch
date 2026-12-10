@@ -96,8 +96,11 @@ and its private key:
      --grpc-tls-cert /ABS/PATH/server.crt \
      --grpc-tls-key /ABS/PATH/server.key
 
-Give both flags or neither. The key must not be encrypted. ``agt serve``
-checks the pair before it loads the model. TLS applies only to the gRPC
+Give both flags or neither. The key must not be encrypted. Use an RSA key
+or an EC key with a named curve: gRPC rejects explicit curve parameters,
+which macOS ``/usr/bin/openssl`` (LibreSSL) writes unless you add
+``-pkeyopt ec_param_enc:named_curve``. ``agt serve`` checks the pair, with
+gRPC itself, before it loads the model. TLS applies only to the gRPC
 port. The REST port stays plaintext.
 
 The certificate must name the host that clients connect to. To connect by
