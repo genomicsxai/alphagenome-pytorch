@@ -3236,12 +3236,13 @@ def validate_multihead(
 
     # Compute junction auPRC (binary classification: true junction vs background)
     if compute_pearson:
-        from sklearn.metrics import average_precision_score as _avg_prec
-
         for modality in heads:
             head_module = heads[modality].module if hasattr(heads[modality], "module") else heads[modality]
             if not isinstance(head_module, SpliceSitesJunctionHead):
                 continue
+            # Only splice heads need sklearn, so import it here, not for every run.
+            from sklearn.metrics import average_precision_score as _avg_prec
+
             if "binary_cls" not in _synced(accumulated_splice[modality]):
                 continue
             bincls = accumulated_splice[modality].get("binary_cls", {})
@@ -3315,7 +3316,6 @@ def validate_multihead(
     # Compute auPRC for classification head
     if compute_pearson:
         import torch.nn.functional as F
-        from sklearn.metrics import average_precision_score
 
         _CLS_NAMES = ["donor_pos", "acceptor_pos", "donor_neg", "acceptor_neg", "no_site"]
 
@@ -3323,6 +3323,7 @@ def validate_multihead(
             head_module = heads[modality].module if hasattr(heads[modality], "module") else heads[modality]
             if not isinstance(head_module, SpliceSitesClassificationHead):
                 continue
+            from sklearn.metrics import average_precision_score
 
             # Active positions + subsampled background, gathered from all ranks.
             all_logits = _gather_cat(accumulated_cls[modality]["logits"], trailing=(5,))  # (N, 5)
