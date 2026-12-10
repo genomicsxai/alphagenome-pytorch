@@ -131,3 +131,45 @@ Clients that do not already trust the issuer must load the certificate:
        ],
    )
    client = dna_client.DnaClient(channel=channel)
+
+Model Versions
+--------------
+
+One process can serve several AlphaGenome networks. Give each as
+``--weights VERSION=PATH``, where ``VERSION`` is ``ALL_FOLDS`` or ``FOLD_0`` to
+``FOLD_3``:
+
+.. code-block:: bash
+
+   agt serve \
+     --weights ALL_FOLDS=/ABS/PATH/model_all_folds.safetensors \
+     --weights FOLD_0=/ABS/PATH/model_fold_0.safetensors \
+     --weights FOLD_1=/ABS/PATH/model_fold_1.safetensors \
+     --fasta /ABS/PATH/hg38.fa \
+     --device cuda
+
+The official client sends ``model_version`` in every prediction and scoring
+request. The server uses it to pick the network:
+
+.. code-block:: python
+
+   fold_0 = dna_client.DnaClient(
+       channel=channel, model_version=dna_client.ModelVersion.FOLD_0
+   )
+   default = dna_client.DnaClient(channel=channel)  # ALL_FOLDS
+
+- A client without ``model_version`` gets the default version: ``ALL_FOLDS``
+  if served, else the first ``--weights`` given.
+- A version that the server does not serve returns ``INVALID_ARGUMENT``. The
+  error details name the served versions.
+- Each response's initial metadata has ``alphagenome-model-version`` with the
+  version that ran.
+- ``GetMetadata`` has no version field. Track metadata is the same for every
+  version, so it answers without loading a network.
+- The server loads a version the first time a request asks for it. That
+  request waits for the load. ``--resident N`` caps how many networks stay
+  loaded.
+- The server runs one model call at a time. Other requests wait.
+
+With one plain ``--weights PATH``, the server does not know which version it
+holds and ignores ``model_version``, as before.

@@ -82,6 +82,56 @@ Example ``GET`` Request
 
    curl -s "http://127.0.0.1:8080/v1/output_metadata?organism=HOMO_SAPIENS"
 
+Model Versions
+--------------
+
+Start the server with ``--weights VERSION=PATH`` for each network to serve
+(``ALL_FOLDS``, ``FOLD_0`` … ``FOLD_3``; see :doc:`/cli`). Then:
+
+- Every ``POST`` route that runs the model (``predict_*``, ``score_*``,
+  ``explain_interval``) takes an optional ``model_version`` field in its body.
+  Without it, the request gets the default version: ``ALL_FOLDS`` if served,
+  else the first ``--weights`` given. Names are case-insensitive.
+- A successful response has ``model_version`` at its top level, with the
+  version that ran.
+- A version that is not served returns 400. The ``error`` names the served
+  versions.
+- ``model_id`` (and ``/v1/models/{id}/...`` paths) select adapter-catalog
+  entries. In this mode they return 400.
+
+.. code-block:: bash
+
+   curl -s -X POST http://127.0.0.1:8080/v1/predict_interval \
+     -H 'Content-Type: application/json' \
+     -d '{"model_version": "FOLD_0",
+          "interval": {"chromosome": "chr19", "start": 40000000, "end": 40131072},
+          "organism": "HOMO_SAPIENS", "requested_outputs": ["DNASE"]}'
+
+``GET /v1/models`` lists one entry per served version:
+
+.. code-block:: json
+
+   {
+     "models": [
+       {"id": "ALL_FOLDS", "kind": "base", "label": "ALL_FOLDS",
+        "model_version": "ALL_FOLDS", "default": true, "resident": true},
+       {"id": "FOLD_0", "kind": "base", "label": "FOLD_0",
+        "model_version": "FOLD_0", "default": false, "resident": false}
+     ],
+     "default_model_version": "ALL_FOLDS"
+   }
+
+``resident`` says whether the network is loaded now. A version that is not
+resident loads when a request first asks for it, and that request waits for
+the load.
+
+``GET /v1/output_metadata`` adds ``model_versions`` (the served versions),
+``default_model_version``, and ``model_version``. Track metadata is the same
+for every version, so this route loads no network. An optional
+``model_version`` query parameter is checked like a body field.
+
+The server runs one model call at a time. Other requests wait.
+
 ``/v1/score_ism_variants`` — In-Silico Mutagenesis Scoring
 ----------------------------------------------------------
 
