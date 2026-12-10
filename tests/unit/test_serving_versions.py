@@ -24,6 +24,7 @@ from torch import nn
 from alphagenome.models import dna_output
 from alphagenome.protos import dna_model_pb2, dna_model_service_pb2, dna_model_service_pb2_grpc
 
+from alphagenome_pytorch.model import AlphaGenome
 from alphagenome_pytorch.extensions.serving.adapter import LocalDnaModelAdapter, SEQUENCE_LENGTH_16KB
 from alphagenome_pytorch.extensions.serving.grpc_service import LocalDnaModelService
 from alphagenome_pytorch.extensions.serving.rest_service import serve_rest
@@ -858,23 +859,75 @@ def test_rest_plain_server_rejects_explicit_version(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+class _TinyNetwork(nn.Module):
+    """Stand-in for AlphaGenome that uses the real ``from_pretrained``."""
+
+    from_pretrained = classmethod(AlphaGenome.from_pretrained.__func__)
+
+    def __init__(self, dtype_policy=None, num_organisms=2):
+        super().__init__()
+        self.layer = nn.Linear(2, 2)
+        self.register_buffer('track_means', torch.zeros(2))
+
+
+def _save(state_dict, path):
+    if path.suffix == '.safetensors':
+        from safetensors.torch import save_file
+
+        save_file(state_dict, str(path))
+    else:
+        torch.save(state_dict, path)
+
+
+def _load_tiny(path):
+    from alphagenome_pytorch.extensions.serving import cli as serve_cli
+
+    with patch.object(serve_cli, 'AlphaGenome', _TinyNetwork):
+        return serve_cli._load_base_model(str(path), 'cpu')
+
+
 @pytest.mark.parametrize('suffix', ['.safetensors', '.pth'])
 def test_load_base_model_reads_safetensors_and_pth(tmp_path, suffix):
     """``--weights VERSION=x.safetensors`` must not depend on torch.load."""
-    from alphagenome_pytorch.extensions.serving import cli as serve_cli
-
-    source = nn.Linear(2, 2)
+    source = _TinyNetwork()
+    source.track_means.fill_(3.0)
     path = tmp_path / f'model{suffix}'
-    if suffix == '.safetensors':
-        from safetensors.torch import save_file
+    _save(source.state_dict(), path)
 
-        save_file(source.state_dict(), str(path))
-    else:
-        torch.save(source.state_dict(), path)
+    model = _load_tiny(path)
 
-    with patch.object(serve_cli, 'AlphaGenome', lambda num_organisms: nn.Linear(2, 2)):
-        model = serve_cli._load_base_model(str(path), 'cpu')
-
-    assert torch.equal(model.weight, source.weight)
-    assert torch.equal(model.bias, source.bias)
+    assert torch.equal(model.layer.weight, source.layer.weight)
+    assert torch.equal(model.track_means, source.track_means)
     assert not model.training
+
+
+@pytest.mark.parametrize(
+    'change, message',
+    [
+        (lambda sd: sd.pop('layer.weight'), 'Missing keys'),
+        (lambda sd: sd.__setitem__('extra.weight', torch.zeros(1)), 'Unexpected keys'),
+        # A training checkpoint wraps the weights: nothing matches.
+        (lambda sd: (sd.clear(), sd.__setitem__('model_state_dict.x', torch.zeros(1))), 'keys'),
+    ],
+    ids=['missing', 'unexpected', 'wrapped'],
+)
+def test_load_base_model_rejects_a_wrong_file(tmp_path, change, message):
+    """A partial or wrong file must not serve a mostly random network."""
+    state_dict = _TinyNetwork().state_dict()
+    change(state_dict)
+    path = tmp_path / 'model.pth'
+    _save(state_dict, path)
+
+    with pytest.raises(RuntimeError, match=message):
+        _load_tiny(path)
+
+
+def test_load_base_model_allows_missing_track_means(tmp_path):
+    """Older weights without track_means load, with a warning."""
+    state_dict = _TinyNetwork().state_dict()
+    del state_dict['track_means']
+    path = tmp_path / 'model.pth'
+    _save(state_dict, path)
+
+    with pytest.warns(UserWarning, match='track_means'):
+        _load_tiny(path)

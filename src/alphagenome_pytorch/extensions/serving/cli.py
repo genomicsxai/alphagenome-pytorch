@@ -302,12 +302,12 @@ def _build_checkpoint_adapter(args: argparse.Namespace) -> LocalDnaModelAdapter:
 def _load_base_model(weights_path: str, device: str) -> torch.nn.Module:
     """Load one pretrained AlphaGenome network onto ``device``.
 
-    Reads ``.safetensors`` with safetensors and other files with
-    ``torch.load``, like the catalog base loader.
+    Uses :meth:`AlphaGenome.from_pretrained`: it reads ``.safetensors`` with
+    safetensors and other files with ``torch.load``, and it raises on
+    unexpected keys and on missing keys other than ``track_means``. So a
+    wrong or partial file fails here instead of serving random weights.
     """
-    model = AlphaGenome(num_organisms=2)
-    _load_catalog_base_weights(model, weights_path)
-    model.to(device)
+    model = AlphaGenome.from_pretrained(weights_path, num_organisms=2, device=device)
     model.eval()
     return model
 
