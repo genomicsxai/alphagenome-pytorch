@@ -365,6 +365,19 @@ def test_grpc_unserved_version_is_invalid_argument(grpc_pool):
     assert calls == [] and loaded == ['ALL_FOLDS']
 
 
+def test_grpc_model_id_is_rejected_in_version_mode(grpc_pool):
+    """As in REST, a pool does not silently ignore a catalog model id."""
+    stub, calls, loaded = grpc_pool
+    with pytest.raises(grpc.RpcError) as exc_info:
+        list(stub.PredictSequence(
+            iter([_predict_request('FOLD_1')]),
+            metadata=(('alphagenome-model-id', 'lora'),),
+        ))
+    assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert 'model_version' in exc_info.value.details()
+    assert calls == [] and loaded == ['ALL_FOLDS']
+
+
 def test_grpc_metadata_needs_no_network(grpc_pool):
     stub, calls, loaded = grpc_pool
     responses = list(stub.GetMetadata(

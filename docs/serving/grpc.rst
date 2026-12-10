@@ -163,6 +163,8 @@ an empty one. The server uses it to pick the network:
   if served, else the first ``--weights`` given.
 - A version that the server does not serve returns ``INVALID_ARGUMENT``. The
   error details name the served versions.
+- The ``alphagenome-model-id`` header selects adapter-catalog entries. On a
+  server with ``VERSION=PATH`` weights it returns ``INVALID_ARGUMENT``.
 - Each response's initial metadata has ``alphagenome-model-version`` with the
   version that ran.
 - ``GetMetadata`` has no version field. Track metadata is the same for every

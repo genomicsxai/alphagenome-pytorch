@@ -339,6 +339,13 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
         model computation inside the block; stream after release.
         """
         if self.versions is not None:
+            if any(k.lower() == _MODEL_ID_METADATA_KEY for k, _ in context.invocation_metadata()):
+                # Same rule as REST: a pool picks a base network by version.
+                raise ValueError(
+                    f"This server picks a base network by model_version, not "
+                    f"'{_MODEL_ID_METADATA_KEY}'. Served: "
+                    f"{', '.join(self.versions.versions)}."
+                )
             if metadata:
                 yield self.versions.metadata_adapter()
                 return
