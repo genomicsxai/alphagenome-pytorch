@@ -288,7 +288,11 @@ def self_signed_pem(directory):
     subprocess.run(
         [
             'openssl', 'req', '-x509', '-newkey', 'ec',
-            '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+            '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+            # LibreSSL (macOS /usr/bin/openssl) writes explicit curve
+            # parameters by default, which gRPC's BoringSSL rejects.
+            '-pkeyopt', 'ec_param_enc:named_curve',
+            '-nodes',
             '-keyout', str(key), '-out', str(cert), '-days', '1',
             '-subj', '/CN=localhost',
             '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1',
