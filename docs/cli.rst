@@ -818,7 +818,8 @@ picks one by ``model_version``.
   time a request asks for it, then stays loaded. ``--resident N`` keeps at most
   ``N`` loaded and unloads the least recently used one first.
 - The networks share the FASTA, track metadata, annotations and scorer
-  settings. Each network adds about 0.9 GB of float32 weights on the device.
+  settings. Each network adds about 1.7 GiB on the device: 450 M parameters,
+  held in float32 (the weights files are about half that size).
 - The process runs one model call at a time, so a load or an unload never
   overlaps a running pass.
 - Version names are case-insensitive. A file whose name looks like
