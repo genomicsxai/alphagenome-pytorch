@@ -33,6 +33,7 @@ test = [
     "pyfaidx",
     "tqdm",
     "logomaker",
+    "scikit-learn",
 ]
 jax = [
     "jax",
@@ -60,6 +61,7 @@ finetuning = [
     "pandas",
     "tqdm",
     "pyfaidx",
+    "scikit-learn",  # auPRC metrics for splice heads
 ]
 scoring = [
     "pyfaidx",

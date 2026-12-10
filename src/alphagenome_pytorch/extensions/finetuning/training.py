@@ -2788,6 +2788,17 @@ def train_epoch_multihead(
 
 
 @torch.no_grad()
+def _average_precision(y_true, y_score) -> float:
+    """Return the average precision (auPRC) of binary labels.
+
+    Only splice-head metrics use it. The import stays here so that
+    validation without a splice head does not need scikit-learn.
+    """
+    from sklearn.metrics import average_precision_score
+
+    return float(average_precision_score(y_true, y_score))
+
+
 def validate_multihead(
     model: nn.Module,
     heads: dict[str, nn.Module],
@@ -3236,8 +3247,6 @@ def validate_multihead(
 
     # Compute junction auPRC (binary classification: true junction vs background)
     if compute_pearson:
-        from sklearn.metrics import average_precision_score as _avg_prec
-
         for modality in heads:
             head_module = heads[modality].module if hasattr(heads[modality], "module") else heads[modality]
             if not isinstance(head_module, SpliceSitesJunctionHead):
@@ -3248,7 +3257,7 @@ def validate_multihead(
             all_pred = _gather_cat(bincls.get("pred", []))
             all_true = _gather_cat(bincls.get("true", []))
             if all_true.sum() > 0 and all_pred.shape[0] > 1:
-                metrics[f"{modality}_auprc_junction"] = _avg_prec(
+                metrics[f"{modality}_auprc_junction"] = _average_precision(
                     all_true.cpu().numpy(), all_pred.cpu().numpy()
                 )
 
@@ -3315,7 +3324,6 @@ def validate_multihead(
     # Compute auPRC for classification head
     if compute_pearson:
         import torch.nn.functional as F
-        from sklearn.metrics import average_precision_score
 
         _CLS_NAMES = ["donor_pos", "acceptor_pos", "donor_neg", "acceptor_neg", "no_site"]
 
@@ -3336,7 +3344,7 @@ def validate_multihead(
 
             for i, cls_name in enumerate(_CLS_NAMES):
                 if true_flat[:, i].sum() > 0:
-                    ap = average_precision_score(true_flat[:, i], probs_flat[:, i])
+                    ap = _average_precision(true_flat[:, i], probs_flat[:, i])
                     metrics[f"{modality}_auprc_{cls_name}"] = ap
 
             # Macro and weighted average over splice-site classes only (exclude no_site)
