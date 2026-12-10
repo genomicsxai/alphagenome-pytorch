@@ -23,6 +23,7 @@ from alphagenome.models import dna_output
 from alphagenome_pytorch.variant_scoring.types import OutputType as PTOutputType
 
 from .adapter import LocalDnaModelAdapter, _OFFICIAL_TO_PT_OUTPUT, _normalize_output_type
+from .versions import ModelVersionLoadError, reject_undeclared_model_version
 from alphagenome_pytorch.extensions.attribution import UnsupportedMethodError
 
 # NOTE: variant-scoring scorer classes (``CenterMaskScorer`` etc.) and
@@ -393,6 +394,14 @@ def _serialize_attribution(result: 'AttributionResult') -> dict[str, Any]:
     return payload
 
 
+#: POST routes that ``_ServingHandler._run_post_route`` handles.
+_POST_ROUTES = frozenset({
+    '/predict_sequence', '/predict_interval', '/predict_variant',
+    '/score_variant', '/score_variants', '/score_ism_variants',
+    '/explain_interval',
+})
+
+
 class _ServingHandler(BaseHTTPRequestHandler):
     # Exactly one of ``adapter`` (singleton mode), ``versions`` (a
     # ``ModelVersionPool``) or ``router`` (catalog mode) is set on the
@@ -420,9 +429,12 @@ class _ServingHandler(BaseHTTPRequestHandler):
         """The served version a request asks for, or ``None`` without a pool.
 
         Raises ``UnknownModelVersionError`` (a 400) for a version that is not
-        served. Singleton and catalog modes ignore ``model_version``.
+        served. Without a pool (singleton and catalog modes), the server does
+        not know its version: an absent or empty ``model_version`` passes and
+        any other value is a 400.
         """
         if self.versions is None:
+            reject_undeclared_model_version(requested)
             return None
         return self.versions.resolve(requested)
 
@@ -506,6 +518,7 @@ class _ServingHandler(BaseHTTPRequestHandler):
             scoped_id, rest = self._scoped_model_id(path)
             if scoped_id is not None and rest == '/metadata':
                 organism = self._parse_query_value('organism')
+                self._resolve_model_version(self._parse_query_value('model_version'))
                 with self._acquire_adapter(scoped_model_id=scoped_id) as adapter:
                     metadata = adapter.output_metadata(organism=organism)
                 self._write_json({'metadata': _serialize_output_metadata(metadata)})
@@ -531,6 +544,7 @@ class _ServingHandler(BaseHTTPRequestHandler):
 
             if path.startswith('/v1/output_metadata'):
                 organism = self._parse_query_value('organism')
+                self._resolve_model_version(self._parse_query_value('model_version'))
                 with self._acquire_adapter() as adapter:
                     metadata = adapter.output_metadata(organism=organism)
                 self._write_json({'metadata': _serialize_output_metadata(metadata)})
@@ -545,6 +559,10 @@ class _ServingHandler(BaseHTTPRequestHandler):
             path = self.path.split('?', 1)[0]
 
             scoped_id, route = self._scoped_model_id(path)
+            if route not in _POST_ROUTES:
+                # Answer before the lock, so an unknown route loads no network.
+                self._write_json({'error': 'Not found'}, status=HTTPStatus.NOT_FOUND)
+                return
             version = self._resolve_model_version(body.get('model_version'))
             # Hold the router lock only across resolve + adapter swap + the model
             # call. `_run_post_route` returns a builder that serializes the
@@ -684,6 +702,9 @@ class _ServingHandler(BaseHTTPRequestHandler):
         if isinstance(exc, ModelNotFoundError):
             self._write_json({'error': f'Unknown model_id: {exc.args[0]!r}'},
                              status=HTTPStatus.NOT_FOUND)
+            return
+        if isinstance(exc, ModelVersionLoadError):
+            self._write_json({'error': str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
             return
         self._write_json({'error': str(exc)}, status=HTTPStatus.BAD_REQUEST)
 

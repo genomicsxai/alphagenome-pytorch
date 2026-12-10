@@ -49,6 +49,33 @@ class UnknownModelVersionError(ValueError):
     """
 
 
+class ModelVersionLoadError(RuntimeError):
+    """A served model version failed to load on first use.
+
+    The message names the version only. The server log has the cause (and
+    the file path, which clients must not see). gRPC maps it to ``INTERNAL``
+    and REST to 500.
+    """
+
+
+def reject_undeclared_model_version(requested: Any) -> None:
+    """Reject an explicit ``model_version`` on a server without a version pool.
+
+    A server started with one plain ``--weights PATH`` (also with
+    ``--checkpoint`` or ``--adapter-catalog``) does not know which version its
+    weights are. It accepts ``None`` and ``""`` (the official client's default)
+    and rejects any other value, so a client never gets a different network
+    than the one it asked for.
+    """
+    if requested is None or requested == "":
+        return
+    raise UnknownModelVersionError(
+        f"model_version {requested!r} was requested, but this server does not "
+        "declare a model version. Send no model_version. (To declare the "
+        "version of base weights, start agt serve with --weights VERSION=PATH.)"
+    )
+
+
 def parse_weights(values: str | Sequence[str]) -> dict[str, str] | None:
     """Parse ``--weights`` values.
 
@@ -171,10 +198,14 @@ class ModelVersionPool:
         self._metadata_adapter = metadata_adapter
         self._lock = threading.RLock()
         self._adapters: OrderedDict[str, Any] = OrderedDict()
+        # Loaded versions, replaced under the lock. Readers take no lock, so
+        # GET /v1/models does not wait behind a running pass or a load.
+        self._loaded: frozenset[str] = frozenset()
         for version, adapter in (adapters or {}).items():
             if version not in self._weights:
                 raise ValueError(f"preloaded model version {version!r} is not served.")
             self._adapters[version] = adapter
+        self._loaded = frozenset(self._adapters)
         if self._limit is not None and len(self._adapters) > self._limit:
             raise ValueError(
                 f"{len(self._adapters)} preloaded versions exceed resident={self._limit}."
@@ -192,9 +223,8 @@ class ModelVersionPool:
 
     @property
     def resident(self) -> list[str]:
-        """Versions loaded now, in the order given."""
-        with self._lock:
-            loaded = set(self._adapters)
+        """Versions loaded now, in the order given. Takes no lock."""
+        loaded = self._loaded
         return [v for v in self._weights if v in loaded]
 
     @property
@@ -271,12 +301,20 @@ class ModelVersionPool:
             while len(self._adapters) >= self._limit:
                 evicted, old = self._adapters.popitem(last=False)
                 LOGGER.info("Evicting model version %s (resident limit %d).", evicted, self._limit)
+                self._loaded = frozenset(self._adapters)
                 _free_network(old)
                 del old
         path = self._weights[version]
         LOGGER.info("Loading model version %s from %s", version, path)
         start = time.perf_counter()
-        adapter = self._load(version, path)
+        try:
+            adapter = self._load(version, path)
+        except Exception as exc:
+            LOGGER.exception("Failed to load model version %s from %s", version, path)
+            raise ModelVersionLoadError(
+                f"model version {version} failed to load; see the server log."
+            ) from exc
         self._adapters[version] = adapter
+        self._loaded = frozenset(self._adapters)
         LOGGER.info("Loaded model version %s in %.1f s", version, time.perf_counter() - start)
         return adapter

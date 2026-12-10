@@ -98,6 +98,14 @@ Start the server with ``--weights VERSION=PATH`` for each network to serve
   versions.
 - ``model_id`` (and ``/v1/models/{id}/...`` paths) select adapter-catalog
   entries. In this mode they return 400.
+- If a network fails to load on first use, the request returns 500. The
+  server log has the cause.
+
+A server started with one plain ``--weights PATH`` (also with
+``--checkpoint`` or ``--adapter-catalog``) does not know which version it
+holds. It accepts requests without ``model_version`` (or with an empty one)
+and returns 400 for any other value. This also applies to a
+``model_version`` query parameter on the metadata routes.
 
 .. code-block:: bash
 

@@ -22,6 +22,8 @@ from alphagenome.models import dna_output
 from alphagenome.models import junction_data_utils, track_data_utils
 from alphagenome.protos import dna_model_pb2, dna_model_service_pb2, dna_model_service_pb2_grpc, tensor_pb2
 
+from alphagenome_pytorch.extensions.serving.versions import reject_undeclared_model_version
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -280,6 +282,10 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
     served ones. The response's initial metadata carries
     ``alphagenome-model-version`` with the version that ran.
 
+    Without a pool (one plain ``--weights PATH``, ``--checkpoint`` or
+    ``--adapter-catalog``), the server does not know its version. It accepts
+    an empty ``model_version`` and returns INVALID_ARGUMENT for any other.
+
     In catalog mode, every RPC must include the metadata header
     ``alphagenome-model-id``; missing it returns FAILED_PRECONDITION and
     unknown ids return NOT_FOUND.
@@ -298,6 +304,7 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
         from alphagenome_pytorch.extensions.serving.versions import (
             ModelVersionPool,
         )
+
         self.router = None
         self.versions = None
         self.adapter = None
@@ -340,6 +347,8 @@ class LocalDnaModelService(dna_model_service_pb2_grpc.DnaModelServiceServicer):
             with self.versions.acquire(version) as adapter:
                 yield adapter
             return
+        if not metadata:
+            reject_undeclared_model_version(model_version)
         if self.router is None:
             yield self.adapter
             return

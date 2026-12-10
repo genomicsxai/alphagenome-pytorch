@@ -30,6 +30,7 @@ from alphagenome_pytorch.extensions.serving.rest_service import serve_rest
 from alphagenome_pytorch.extensions.serving.scorer import VariantScorer
 from alphagenome_pytorch.extensions.serving.versions import (
     MODEL_VERSIONS,
+    ModelVersionLoadError,
     ModelVersionPool,
     UnknownModelVersionError,
     default_model_version,
@@ -633,3 +634,207 @@ def test_serve_argparse_accepts_repeated_weights():
     assert args.resident == 2
     args = parser.parse_args(['serve', '--weights', '/m.pth', '--fasta', 'hg38.fa'])
     assert args.weights == ['/m.pth'] and args.resident is None
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: lock-free discovery, load failures, unknown routes
+# ---------------------------------------------------------------------------
+
+
+def test_pool_resident_and_list_models_take_no_lock():
+    """GET /v1/models must not wait behind a running pass."""
+    pool = ModelVersionPool({'ALL_FOLDS': '/a', 'FOLD_0': '/b'}, _Loader())
+    in_pass = threading.Event()
+    finish_pass = threading.Event()
+
+    def running_pass():
+        with pool.acquire('ALL_FOLDS'):
+            in_pass.set()
+            finish_pass.wait(timeout=5)
+
+    thread = threading.Thread(target=running_pass)
+    thread.start()
+    try:
+        assert in_pass.wait(timeout=5)
+        result: list = []
+        reader = threading.Thread(target=lambda: result.append(pool.list_models()))
+        reader.start()
+        reader.join(timeout=2)
+        assert not reader.is_alive(), 'list_models waited for the pool lock'
+        assert [m['resident'] for m in result[0]] == [True, False]
+    finally:
+        finish_pass.set()
+        thread.join(timeout=5)
+
+
+def _failing_load(version, path):
+    if version == 'FOLD_0':
+        raise FileNotFoundError(path)
+    return _fake_adapter(version)
+
+
+def test_pool_load_failure_hides_the_path_and_keeps_serving():
+    pool = ModelVersionPool(
+        {'ALL_FOLDS': '/a', 'FOLD_0': '/secret/fold_0.safetensors'}, _failing_load,
+    )
+    with pytest.raises(ModelVersionLoadError) as exc_info:
+        with pool.acquire('FOLD_0'):
+            pass
+    assert 'FOLD_0' in str(exc_info.value)
+    assert '/secret' not in str(exc_info.value)
+    assert pool.resident == ['ALL_FOLDS']
+    with pool.acquire('ALL_FOLDS') as adapter:
+        assert adapter.version == 'ALL_FOLDS'
+
+
+def _failing_transport_pool(monkeypatch):
+    monkeypatch.setitem(__import__('sys').modules, 'anndata', FakeAnndataModule)
+
+    def load(version, path):
+        if version == 'FOLD_0':
+            raise FileNotFoundError(path)
+        return LocalDnaModelAdapter(FakeRuntime())
+
+    return ModelVersionPool(
+        {'ALL_FOLDS': '/w/a', 'FOLD_0': '/secret/fold_0'}, load,
+        metadata_adapter=LocalDnaModelAdapter(FakeRuntime()),
+    )
+
+
+def test_grpc_load_failure_is_internal(monkeypatch):
+    pool = _failing_transport_pool(monkeypatch)
+    for stub in _start_grpc(pool):
+        with pytest.raises(grpc.RpcError) as exc_info:
+            list(stub.PredictSequence(iter([_predict_request('FOLD_0')])))
+        assert exc_info.value.code() == grpc.StatusCode.INTERNAL
+        assert '/secret' not in exc_info.value.details()
+
+
+def test_rest_load_failure_is_500(monkeypatch):
+    pool = _failing_transport_pool(monkeypatch)
+    for address in _start_rest(pool):
+        status, payload = _request(
+            address, 'POST', '/v1/predict_sequence', _predict_body(model_version='FOLD_0'),
+        )
+        assert status == 500
+        assert 'FOLD_0' in payload['error'] and '/secret' not in payload['error']
+
+
+def test_rest_unknown_route_loads_no_network(rest_pool):
+    address, calls, loaded = rest_pool
+    status, _ = _request(
+        address, 'POST', '/v1/no_such_route', _predict_body(model_version='FOLD_1'),
+    )
+    assert status == 404
+    assert calls == [] and loaded == ['ALL_FOLDS']
+
+
+# ---------------------------------------------------------------------------
+# Servers without a version pool reject an explicit model_version
+# ---------------------------------------------------------------------------
+
+
+def _start_grpc(target):
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    dna_model_service_pb2_grpc.add_DnaModelServiceServicer_to_server(
+        LocalDnaModelService(target), server,
+    )
+    port = server.add_insecure_port('127.0.0.1:0')
+    server.start()
+    channel = grpc.insecure_channel(f'127.0.0.1:{port}')
+    try:
+        yield dna_model_service_pb2_grpc.DnaModelServiceStub(channel)
+    finally:
+        channel.close()
+        server.stop(grace=0.0)
+
+
+def _start_rest(target):
+    server = serve_rest(target, host='127.0.0.1', port=0, wait=False)
+    try:
+        yield server.server_address
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _plain_adapter(monkeypatch):
+    monkeypatch.setitem(__import__('sys').modules, 'anndata', FakeAnndataModule)
+    runtime = FakeRuntime()
+    return LocalDnaModelAdapter(runtime, scorer=VariantScorer(runtime, FakeScoringModel()))
+
+
+@pytest.mark.parametrize(
+    ('requested', 'ok'), [('', True), ('ALL_FOLDS', False), ('FOLD_1', False)],
+)
+def test_grpc_plain_server_rejects_explicit_version(monkeypatch, requested, ok):
+    for stub in _start_grpc(_plain_adapter(monkeypatch)):
+        call = stub.PredictSequence(iter([_predict_request(requested)]))
+        if ok:
+            assert len(list(call)) == 1
+            continue
+        with pytest.raises(grpc.RpcError) as exc_info:
+            list(call)
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+        assert '--weights VERSION=PATH' in exc_info.value.details()
+
+
+def test_grpc_plain_server_rejects_version_on_scoring_rpc(monkeypatch):
+    from alphagenome.data import genome
+
+    request = dna_model_service_pb2.ScoreVariantRequest(
+        interval=genome.Interval('chr1', 0, SEQUENCE_LENGTH_16KB).to_proto(),
+        variant=genome.Variant('chr1', 10, 'A', 'C').to_proto(),
+        organism=dna_model_pb2.ORGANISM_HOMO_SAPIENS,
+        model_version='FOLD_0',
+    )
+    for stub in _start_grpc(_plain_adapter(monkeypatch)):
+        with pytest.raises(grpc.RpcError) as exc_info:
+            list(stub.ScoreVariant(iter([request])))
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+
+def test_grpc_catalog_server_rejects_explicit_version(monkeypatch):
+    """The check runs before catalog routing, so no adapter is built."""
+    from alphagenome_pytorch.extensions.serving.router import (
+        ServedModelEntry,
+        ServedModelRouter,
+    )
+
+    monkeypatch.setitem(__import__('sys').modules, 'anndata', FakeAnndataModule)
+    router = ServedModelRouter(
+        base_model=nn.Linear(4, 4),
+        runtime=FakeRuntime(),
+        entries=[ServedModelEntry(
+            id='m1', label='M1', kind='adapter', base_model_hash='sha256:demo',
+        )],
+        adapter_factory=lambda r, e: object(),
+    )
+    for stub in _start_grpc(router):
+        with pytest.raises(grpc.RpcError) as exc_info:
+            list(stub.PredictSequence(
+                iter([_predict_request('FOLD_1')]),
+                metadata=(('alphagenome-model-id', 'm1'),),
+            ))
+        assert exc_info.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+
+def test_rest_plain_server_rejects_explicit_version(monkeypatch):
+    for address in _start_rest(_plain_adapter(monkeypatch)):
+        status, payload = _request(
+            address, 'POST', '/v1/predict_sequence', _predict_body(model_version='FOLD_1'),
+        )
+        assert status == 400 and '--weights VERSION=PATH' in payload['error']
+
+        status, payload = _request(
+            address, 'POST', '/v1/predict_sequence', _predict_body(model_version=''),
+        )
+        assert status == 200 and 'model_version' not in payload
+
+        status, _ = _request(address, 'POST', '/v1/predict_sequence', _predict_body())
+        assert status == 200
+
+        status, _ = _request(address, 'GET', '/v1/output_metadata?model_version=FOLD_1')
+        assert status == 400
+        status, _ = _request(address, 'GET', '/v1/output_metadata')
+        assert status == 200

@@ -826,6 +826,13 @@ picks one by ``model_version``.
   ``NAME=...`` needs a path prefix, such as ``./NAME=....pth``.
 - ``VERSION=PATH`` weights serve base networks only: ``--checkpoint`` and
   ``--adapter-catalog`` still take one plain ``--weights PATH``.
+- One labelled network, such as ``--weights FOLD_1=PATH``, declares its
+  version. Requests for another version fail. Like any labelled set, it runs
+  one model call at a time.
+- With one plain ``--weights PATH`` (also with ``--checkpoint`` or
+  ``--adapter-catalog``), the server does not know its version.
+  A request that names a ``model_version`` fails (gRPC ``INVALID_ARGUMENT``,
+  REST 400). Requests without one work as before.
 
 See :doc:`/serving/grpc` and :doc:`/serving/rest` for how requests choose a
 version.

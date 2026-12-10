@@ -148,8 +148,9 @@ One process can serve several AlphaGenome networks. Give each as
      --fasta /ABS/PATH/hg38.fa \
      --device cuda
 
-The official client sends ``model_version`` in every prediction and scoring
-request. The server uses it to pick the network:
+Every prediction and scoring request has a ``model_version`` field. The
+official client fills it when you give ``model_version``; otherwise it sends
+an empty one. The server uses it to pick the network:
 
 .. code-block:: python
 
@@ -170,6 +171,11 @@ request. The server uses it to pick the network:
   request waits for the load. ``--resident N`` caps how many networks stay
   loaded.
 - The server runs one model call at a time. Other requests wait.
+- If a network fails to load on first use, the request returns ``INTERNAL``.
+  The server log has the cause.
 
-With one plain ``--weights PATH``, the server does not know which version it
-holds and ignores ``model_version``, as before.
+With one plain ``--weights PATH`` (also with ``--checkpoint`` or
+``--adapter-catalog``), the server does not know which version it holds. It
+accepts requests without ``model_version`` and returns ``INVALID_ARGUMENT``
+for any explicit version. To declare the version of a single network, give
+it a label, for example ``--weights FOLD_1=PATH``.
