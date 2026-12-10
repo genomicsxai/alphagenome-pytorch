@@ -1,7 +1,7 @@
 """
 Losses for AlphaGenome PyTorch.
 
-Ported from alphagenome_research.model.losses (JAX implementation).
+Ported from alphagenome_research.v1.model.losses (JAX implementation).
 """
 
 from typing import Dict, Optional, Tuple
@@ -242,7 +242,7 @@ def cross_entropy_loss(
 ) -> Tensor:
     """Cross entropy loss on counts.
 
-    Mirrors JAX ``alphagenome_research.model.losses.cross_entropy_loss``: eps
+    Mirrors JAX ``alphagenome_research.v1.model.losses.cross_entropy_loss``: eps
     is added to targets and predictions, both are normalized to ratios over
     the masked axis, and fully-masked reduction axes are skipped so they do
     not propagate NaNs from 0/0 normalization.

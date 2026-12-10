@@ -75,8 +75,15 @@ def get_track_means_for_head(metadata, head_name, num_tracks):
 
 def extract_track_means():
     """Extract track means from JAX metadata for all heads."""
-    from alphagenome_research.model import dna_model
-    from alphagenome_research.model.metadata import metadata as metadata_module
+    try:
+        from alphagenome_research.v1.model import dna_model
+        from alphagenome_research.v1.model.metadata import metadata as metadata_module
+    except ModuleNotFoundError as e:
+        if e.name != "alphagenome_research.v1":
+            raise
+        # alphagenome_research < 0.4.0 keeps the model package at the top level.
+        from alphagenome_research.model import dna_model
+        from alphagenome_research.model.metadata import metadata as metadata_module
 
     print("\nExtracting track_means from JAX metadata...")
     print("  Loading metadata for HOMO_SAPIENS...")

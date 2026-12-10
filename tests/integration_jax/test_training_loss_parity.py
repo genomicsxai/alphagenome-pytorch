@@ -128,8 +128,8 @@ def run_jax_training_backward(jax_model):
     import jax.numpy as jnp
     import haiku as hk
     import jmp
-    from alphagenome_research.model import model as jax_model_module
-    from alphagenome_research.model import losses as jax_losses
+    from alphagenome_research.v1.model import model as jax_model_module
+    from alphagenome_research.v1.model import losses as jax_losses
     import numpy as np
 
     jmp_policy = jmp.get_policy('params=float32,compute=float32,output=float32')
@@ -473,8 +473,8 @@ def run_jax_training_per_head_loss(jax_model):
     import jax.numpy as jnp
     import haiku as hk
     import jmp
-    from alphagenome_research.model import model as jax_model_module
-    from alphagenome_research.model import losses as jax_losses
+    from alphagenome_research.v1.model import model as jax_model_module
+    from alphagenome_research.v1.model import losses as jax_losses
 
     jmp_policy = jmp.get_policy('params=float32,compute=float32,output=float32')
 

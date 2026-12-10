@@ -10,7 +10,7 @@ import argparse
 # Add src to path
 sys.path.append(os.path.join(os.getcwd(), 'src'))
 
-from alphagenome_research.model import dna_model
+from alphagenome_research.v1.model import dna_model
 from alphagenome.models import dna_output
 from alphagenome_pytorch.model import AlphaGenome
 

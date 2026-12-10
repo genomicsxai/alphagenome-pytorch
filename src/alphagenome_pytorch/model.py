@@ -193,7 +193,7 @@ class TransformerTower(nn.Module):
 class AlphaGenome(nn.Module):
     """Main AlphaGenome model for genomic sequence analysis.
 
-    Matches JAX: alphagenome_research.model.model.AlphaGenome
+    Matches JAX: alphagenome_research.v1.model.model.AlphaGenome
 
     The model predicts various genomic tracks (ATAC, DNASE, CAGE, etc.) and
     contact maps from DNA sequences.

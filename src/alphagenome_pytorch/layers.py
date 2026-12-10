@@ -56,7 +56,7 @@ class BilinearOp(nn.Module):
 class Pool1d(nn.Module):
     """1D pooling with SAME padding. Expects NCL input (B, C, S).
 
-    Matches JAX: alphagenome_research.model.layers.pool
+    Matches JAX: alphagenome_research.v1.model.layers.pool
     JAX uses padding='SAME' which pads input to ensure output_size = ceil(input_size / stride).
     """
     def __init__(self, kernel_size: int, stride: int = None, method: str = 'max'):
@@ -90,7 +90,7 @@ class RMSBatchNorm(nn.Module):
     """RMS Batch Normalization supporting both channels-first and channels-last formats.
 
     Normalizes over the channel dimension using stored running statistics.
-    Matches JAX: alphagenome_research.model.layers.RMSBatchNorm
+    Matches JAX: alphagenome_research.v1.model.layers.RMSBatchNorm
 
     Args:
         num_features: Number of channels.
@@ -130,7 +130,7 @@ class LayerNorm(nn.Module):
     Expects NLC format (B, S, C) - used by TransformerTower.
     Normalizes over the last dimension(s).
 
-    Matches JAX: alphagenome_research.model.layers.LayerNorm
+    Matches JAX: alphagenome_research.v1.model.layers.LayerNorm
     JAX computes variance in float32 for numerical stability, then casts back.
     Here, we compute the entire normalization in float32 to use standard
     DeepLIFT rules, then cast back to the input dtype before applying weight

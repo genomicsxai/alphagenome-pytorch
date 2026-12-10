@@ -24,7 +24,7 @@ def jax_available():
 def alphagenome_research_available():
     """Check if alphagenome_research is available."""
     try:
-        from alphagenome_research.model import dna_model
+        from alphagenome_research.v1.model import dna_model
         return True
     except ImportError:
         pytest.skip("alphagenome_research not installed")

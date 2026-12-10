@@ -34,7 +34,7 @@ jobs:
           # Install CPU-only PyTorch
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           # Install alphagenome_research
-          pip install git+https://github.com/google-deepmind/alphagenome_research.git
+          pip install "git+https://github.com/google-deepmind/alphagenome_research.git@v0.4.0"
           pip install -e ".[test]"
 
       - name: Run integration tests (PyTorch-only)

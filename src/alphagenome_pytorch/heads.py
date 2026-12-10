@@ -28,7 +28,7 @@ def predictions_scaling(
 ) -> torch.Tensor:
     """Scales predictions to experimental data scale.
 
-    Matches JAX: alphagenome_research.model.heads.predictions_scaling
+    Matches JAX: alphagenome_research.v1.model.heads.predictions_scaling
 
     Args:
         x: Model predictions - NLC (B, S, C) if channels_last else NCL (B, C, S)
@@ -78,7 +78,7 @@ def targets_scaling(
     """Scales targets from experimental data to model prediction space.
 
     Inverse of predictions_scaling. Used to scale targets before loss computation.
-    Matches JAX: alphagenome_research.model.heads.targets_scaling
+    Matches JAX: alphagenome_research.v1.model.heads.targets_scaling
 
     Args:
         x: Targets in experimental space - NLC (B, S, C) if channels_last else NCL (B, C, S)
@@ -135,7 +135,7 @@ class MultiOrganismLinear(nn.Module):
     """Linear layer with organism-specific weights. Expects NLC format (B, S, C).
 
     Used for non-sequence operations like ContactMapsHead on pair activations.
-    JAX: alphagenome_research.model.heads._MultiOrganismLinear
+    JAX: alphagenome_research.v1.model.heads._MultiOrganismLinear
     """
     def __init__(
         self,
@@ -246,7 +246,7 @@ class GenomeTracksHead(nn.Module):
     Internal computation is NCL for Conv1d efficiency.
     Outputs NLC format (B, S, T) to match JAX reference.
 
-    Matches JAX: alphagenome_research.model.heads.GenomeTracksHead
+    Matches JAX: alphagenome_research.v1.model.heads.GenomeTracksHead
     """
 
     def __init__(
@@ -435,7 +435,7 @@ class GenomeTracksHead(nn.Module):
 class ContactMapsHead(nn.Module):
     """
     Predicts contact maps from pairwise embeddings.
-    JAX: alphagenome_research.model.heads.ContactMapsHead
+    JAX: alphagenome_research.v1.model.heads.ContactMapsHead
     """
     def __init__(
         self,
@@ -474,7 +474,7 @@ class SpliceSitesClassificationHead(nn.Module):
     Outputs NLC format (B, S, 5) to match JAX reference.
 
     Classes: Donor+, Acceptor+, Donor-, Acceptor-, Not a splice site
-    JAX: alphagenome_research.model.heads.SpliceSitesClassificationHead
+    JAX: alphagenome_research.v1.model.heads.SpliceSitesClassificationHead
     """
 
     def __init__(self, in_channels=TRUNK_DIM, num_organisms=2):
@@ -514,7 +514,7 @@ class SpliceSitesUsageHead(nn.Module):
     Outputs NLC format (B, S, T) to match JAX reference.
 
     Outputs proportion of RNA using each splice site.
-    JAX: alphagenome_research.model.heads.SpliceSitesUsageHead
+    JAX: alphagenome_research.v1.model.heads.SpliceSitesUsageHead
     """
 
     def __init__(
@@ -582,7 +582,7 @@ class SpliceSitesUsageHead(nn.Module):
 class SpliceSitesJunctionHead(nn.Module):
     """Predicts splice junction read counts. Expects NCL format (B, C, S).
 
-    JAX: alphagenome_research.model.heads.SpliceSitesJunctionHead
+    JAX: alphagenome_research.v1.model.heads.SpliceSitesJunctionHead
     """
     def __init__(
         self,
