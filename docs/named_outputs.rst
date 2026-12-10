@@ -345,14 +345,30 @@ Stripping padding after the fact
 Computing metrics over real tracks
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-For an aligned single-organism batch, pass the same metadata selection to
-``compute_metrics()`` for predictions and targets. Both input tensors have
-shape ``(batch, positions, tracks)`` in raw channel order. The metric excludes
-padding before computing correlations or averaging across tracks.
+``compute_metrics()`` accepts a ``NamedTrackTensor`` for predictions or
+targets. It uses the tensor's ``padding_mask()`` and excludes padding channels
+before it computes correlations or averages across tracks. Predictions and
+targets must have the same shape ``(batch, positions, tracks)``. Keep padding
+in the named output if the targets use the raw channel order. The padding
+marks come from the model's catalog. If no catalog is attached, ``predict()``
+loads the built-in one.
 
 .. code-block:: python
 
    from alphagenome_pytorch.metrics import compute_metrics
+
+   out = model.predict(
+       dna_onehot, organism_index=0,
+       named_outputs=True,
+       include_padding=True,
+   )
+   metrics = compute_metrics(out.procap[128], targets)
+
+For raw tensors, get the same mask from the catalog. Use the matching organism
+and channel width.
+
+.. code-block:: python
+
    from alphagenome_pytorch.named_outputs import TrackMetadataCatalog
 
    catalog = TrackMetadataCatalog.load_builtin("human")
@@ -362,9 +378,12 @@ padding before computing correlations or averaging across tracks.
    )
    metrics = compute_metrics(pred, targets, track_mask=track_mask)
 
-For an existing named output with padding retained and the matching catalog
-attached, use ``out.procap[128].padding_mask()`` to get the same mask. A head
-with no real tracks, such as mouse PRO-cap, yields an empty metrics dictionary.
+For a named tensor, an explicit ``track_mask`` is combined with the padding
+mask. An exclusion filter such as
+``out.procap[128].mask(predicate=lambda t: t.get("strand") != "-")`` also
+matches padding tracks, but they stay excluded. To keep padding, pass the
+plain ``.tensor``. A head with no real tracks, such as mouse PRO-cap, yields
+an empty metrics dictionary.
 For mixed-organism batches, group samples by organism before computing metrics.
 
 Checking individual tracks

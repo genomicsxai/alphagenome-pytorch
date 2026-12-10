@@ -99,7 +99,6 @@ def test_compute_metrics():
     assert "count_pearson_r_track_b" in metrics
 
 
-
 def test_compute_metrics_track_mask_matches_slicing():
     from alphagenome_pytorch.metrics import compute_metrics
 
@@ -138,6 +137,80 @@ def test_compute_metrics_rejects_invalid_track_mask(track_mask, error):
     pred = torch.zeros(2, 3, 4)
     with pytest.raises(error, match="track_mask"):
         compute_metrics(pred, pred, track_mask=track_mask)
+
+
+_PADDED_NAMES = ["first", "Padding", "third", "Padding"]
+
+
+def _named(tensor, track_names, track_axis=-1):
+    from alphagenome_pytorch.named_outputs import NamedTrackTensor, TrackMetadata
+
+    tracks = tuple(
+        TrackMetadata(i, "procap", 0, name) for i, name in enumerate(track_names)
+    )
+    return NamedTrackTensor(
+        tensor=tensor,
+        tracks=tracks,
+        output_name="procap",
+        resolution=128,
+        track_axis=track_axis,
+    )
+
+
+@pytest.mark.parametrize("named", ["pred", "true", "both"])
+def test_compute_metrics_named_input_drops_padding(named):
+    from alphagenome_pytorch.metrics import compute_metrics
+
+    pred = torch.randn(3, 5, 4)
+    true = torch.randn(3, 5, 4)
+    pred[..., 1] = float("nan")
+    true[..., 3] = float("nan")
+    real = torch.tensor([True, False, True, False])
+    pred_in = _named(pred, _PADDED_NAMES) if named in ("pred", "both") else pred
+    true_in = _named(true, _PADDED_NAMES) if named in ("true", "both") else true
+
+    expected = compute_metrics(pred[..., real], true[..., real])
+    assert compute_metrics(pred_in, true_in) == expected
+
+
+def test_compute_metrics_explicit_mask_combines_with_padding():
+    from alphagenome_pytorch.metrics import compute_metrics
+
+    pred = torch.randn(3, 5, 4)
+    true = torch.randn(3, 5, 4)
+    # Selects "third" and the last padding track; padding must still be dropped.
+    track_mask = torch.tensor([False, False, True, True])
+
+    actual = compute_metrics(_named(pred, _PADDED_NAMES), true, track_mask=track_mask)
+    assert actual == compute_metrics(pred[..., [2]], true[..., [2]])
+
+
+@pytest.mark.parametrize(
+    "names", [["Padding", "Padding"], []], ids=["all-padding", "zero-tracks"]
+)
+def test_compute_metrics_named_without_real_tracks_is_empty(names):
+    from alphagenome_pytorch.metrics import compute_metrics
+
+    pred = torch.randn(3, 5, len(names))
+    assert compute_metrics(_named(pred, names), pred) == {}
+
+
+def test_compute_metrics_rejects_mismatched_named_padding():
+    from alphagenome_pytorch.metrics import compute_metrics
+
+    pred = torch.randn(3, 5, 4)
+    with pytest.raises(ValueError, match="different tracks as padding"):
+        compute_metrics(
+            _named(pred, _PADDED_NAMES), _named(pred, ["a", "b", "c", "Padding"])
+        )
+
+
+def test_compute_metrics_rejects_named_tracks_not_last():
+    from alphagenome_pytorch.metrics import compute_metrics
+
+    pred = torch.randn(3, 4, 5)
+    with pytest.raises(ValueError, match="last axis"):
+        compute_metrics(_named(pred, _PADDED_NAMES, track_axis=1), pred)
 
 
 def test_compute_metrics_single_sample():
