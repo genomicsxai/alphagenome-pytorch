@@ -35,8 +35,9 @@ For reproducible experiments, use ``--config config.yaml``.
       sequence_length: 1048576           # Input sequence length
 
       # Global output resolutions - can be overridden per-modality
-      # Use "1" for 1bp resolution, "128" for 128bp, or "1,128" for both
-      # resolutions: "1"                 # Omit for assay defaults (1,128 for ATAC, 128 for ChIP)
+      # null = assay defaults (1,128 for ATAC/RNA/DNase/CAGE/PRO-cap, 128 for ChIP)
+      # Or set "1", "128", "1,128", or [1, 128]
+      resolutions: null
 
       # Caching options (memory vs speed tradeoff)
       cache_genome: false                # Cache genome in memory (~12GB for hg38)

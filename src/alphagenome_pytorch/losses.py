@@ -15,6 +15,19 @@ from torch import Tensor
 MULTINOMIAL_SEGMENT_BP = 2**17
 
 
+def _smallest_divisor_at_least(n: int, lower: int) -> int:
+    """Return the smallest divisor of ``n`` that is at least ``lower``."""
+    best = n
+    for d in range(1, math.isqrt(n) + 1):
+        if n % d == 0:
+            if d >= lower and d < best:
+                best = d
+            pair = n // d
+            if pair >= lower and pair < best:
+                best = pair
+    return best
+
+
 def _compute_multinomial_resolution(
     seq_len: int,
     num_segments: int | None = None,
@@ -51,8 +64,11 @@ def _compute_multinomial_resolution(
 
     if min_segment_size is not None:
         resolution = min(seq_len, max(resolution, min_segment_size))
-
-    if seq_len % resolution:
+        if seq_len % resolution:
+            # Honor the requested minimum rather than shrinking via gcd (which
+            # can collapse to 1-bin segments with zero positional loss).
+            resolution = _smallest_divisor_at_least(seq_len, resolution)
+    elif seq_len % resolution:
         # The loss reshapes into equal segments; fall back to the greatest common
         # divisor that tiles the sequence.
         resolution = math.gcd(seq_len, resolution)

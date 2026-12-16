@@ -359,6 +359,7 @@ class TestCrossEntropyLossEquivalence:
         )
 
 
+@pytest.mark.jax
 @pytest.mark.parametrize("channels_last", [True, False])
 def test_dual_resolution_objective_and_gradients(jax_losses, torch, channels_last):
     """Compare both profile gradients, including pooling and scaled RNA targets."""

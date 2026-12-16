@@ -1028,6 +1028,10 @@ def main() -> None:
         sys.exit("Error: --regions requires --regions-bed and --bigwig")
     if run_ism and (not args.regions_bed or not args.genome):
         sys.exit("Error: --ism requires --regions-bed and --genome")
+    if args.num_segments is not None and args.num_segments <= 0:
+        sys.exit("Error: --num-segments must be positive")
+    if args.min_segment_size is not None and args.min_segment_size <= 0:
+        sys.exit("Error: --min-segment-size must be positive")
     if args.score_window_bp is not None and args.score_window_bp > args.sequence_length:
         sys.exit(
             "Error: --score-window-bp cannot exceed --sequence-length. "

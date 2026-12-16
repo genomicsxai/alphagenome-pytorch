@@ -354,6 +354,7 @@ class TestModalityConfigs:
             assert config.name == key, f"Config name '{config.name}' doesn't match key '{key}'"
 
 
+@pytest.mark.unit
 def test_epoch_helpers_use_model_space_and_both_heads():
     from alphagenome_pytorch.extensions.finetuning.training import train_epoch, validate
     from alphagenome_pytorch.heads import GenomeTracksHead
@@ -391,6 +392,51 @@ def test_epoch_helpers_use_model_space_and_both_heads():
     assert validation == pytest.approx(expected)
 
 
+@pytest.mark.unit
+def test_epoch_helpers_resolution_subset_and_mismatch():
+    from alphagenome_pytorch.extensions.finetuning.training import train_epoch, validate
+    from alphagenome_pytorch.heads import GenomeTracksHead
+
+    class Trunk(torch.nn.Module):
+        def forward(self, x, organism_idx, **kwargs):
+            return {"embeddings_1bp": x, "embeddings_128bp": x[:, :, ::128]}
+
+    model = Trunk()
+    head = GenomeTracksHead(2, 1, resolutions=[128], num_organisms=1, track_means=torch.tensor([[0.25]]))
+    x = torch.rand(1, 2, 512)
+    batch = [(x, {128: torch.rand(1, 4, 1)})]
+    opt = torch.optim.SGD(head.parameters(), lr=0.0)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0)
+
+    # Selecting resolutions=(128,) with default {1: 1.0, 128: 1.0} weights works cleanly.
+    t_loss = train_epoch(
+        model, head, batch, opt, sched,
+        device=torch.device("cpu"),
+        resolution_weights=MODALITY_CONFIGS["atac"].default_resolution_weights,
+        positional_weight=5.0, epoch=1, log_every=1,
+        resolutions=(128,), count_weight=2.0,
+    )
+    v_loss = validate(
+        model, head, batch,
+        device=torch.device("cpu"),
+        resolution_weights=MODALITY_CONFIGS["atac"].default_resolution_weights,
+        positional_weight=5.0,
+        resolutions=(128,), count_weight=2.0,
+    )
+    assert t_loss == pytest.approx(v_loss)
+
+    # Requesting a resolution not present in resolution_weights raises upfront.
+    with pytest.raises(ValueError, match="Missing resolution_weights"):
+        train_epoch(
+            model, head, batch, opt, sched,
+            device=torch.device("cpu"),
+            resolution_weights={128: 1.0},
+            positional_weight=5.0, epoch=1, log_every=1,
+            resolutions=(1, 128),
+        )
+
+
+@pytest.mark.unit
 def test_target_scaling_small_and_padded_means():
     from alphagenome_pytorch.heads import targets_scaling
 

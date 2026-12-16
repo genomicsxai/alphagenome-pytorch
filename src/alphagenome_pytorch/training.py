@@ -113,8 +113,11 @@ class AlphaGenomeLoss(nn.Module):
             heads it names and leaves the rest at their upstream defaults
             (1.0 for count and splice-site heads, 0.2 for splice junctions).
             Pass `None` to use the defaults unchanged.
-        multinomial_resolution: Explicit window size in output bins. By default
-            use 131072 bp at each resolution, capped at the sequence length.
+        multinomial_resolution: Explicit window size in output bins (int, or
+            per-resolution dict mapping resolution -> window size in bins). An
+            int larger than a resolution's bin count is capped to one segment at
+            that resolution. By default (None) use 131072 bp at each resolution,
+            capped at the sequence length.
         num_segments: Override the default with a segment count per resolution.
         positional_weight: Weight for positional component of multinomial loss.
             JAX production uses 5.0 (default), matching Borzoi.
@@ -125,7 +128,7 @@ class AlphaGenomeLoss(nn.Module):
         model: Optional[nn.Module] = None,
         heads: Optional[List[str]] = None,
         head_weights: Optional[Dict[str, float]] = None,
-        multinomial_resolution: Optional[int] = None,
+        multinomial_resolution: Optional[int | Dict[int, int]] = None,
         positional_weight: float = 5.0,  # JAX production value
         gene_loss_weights: Optional[Dict[str, float]] = None,
         gene_cross_track_weight: float = 5.0,
@@ -140,8 +143,20 @@ class AlphaGenomeLoss(nn.Module):
         # unless explicitly overridden), and we never alias/mutate the
         # module-level constant.
         self.head_weights = {**DEFAULT_HEAD_WEIGHTS, **(head_weights or {})}
-        if multinomial_resolution is not None and (num_segments is not None or multinomial_resolution <= 0):
-            raise ValueError("Specify either a positive multinomial_resolution or num_segments")
+        if multinomial_resolution is not None and num_segments is not None:
+            raise ValueError("Specify either multinomial_resolution or num_segments, not both")
+        if multinomial_resolution is not None:
+            if isinstance(multinomial_resolution, dict):
+                if not multinomial_resolution or any(
+                    isinstance(v, bool) or not isinstance(v, int) or v <= 0
+                    for v in multinomial_resolution.values()
+                ):
+                    raise ValueError("multinomial_resolution dict values must be positive integers")
+                multinomial_resolution = dict(multinomial_resolution)
+            elif isinstance(multinomial_resolution, bool) or not isinstance(multinomial_resolution, int) or multinomial_resolution <= 0:
+                raise ValueError("multinomial_resolution must be a positive int or dict[int, int]")
+        if num_segments is not None and (isinstance(num_segments, bool) or num_segments <= 0):
+            raise ValueError("num_segments must be positive")
         self.num_segments = num_segments
         self.multinomial_resolution = multinomial_resolution
         self.positional_weight = positional_weight
@@ -341,7 +356,13 @@ class AlphaGenomeLoss(nn.Module):
         else:
             # If mask is provided, we assume it matches the output format.
             # We need to determine channels_last for scale/multinomial_loss.
-            is_channels_last = (mask.shape[-2] == 1)
+            if mask.shape[-2] == 1 and mask.shape[-1] == 1:
+                if output.shape[-2] == 1 and output.shape[-1] != 1:
+                    is_channels_last = False
+                else:
+                    is_channels_last = True
+            else:
+                is_channels_last = (mask.shape[-2] == 1)
 
         # Contact maps use MSE (no scaling needed)
         if head == 'contact_maps':
@@ -349,10 +370,20 @@ class AlphaGenomeLoss(nn.Module):
 
         axis = -2 if is_channels_last else -1
         if isinstance(target, dict):
-            target = target[resolution] if resolution in target else target[1]
+            if resolution in target:
+                target = target[resolution]
+            elif (resolution == 128 or resolution is None) and 1 in target:
+                target = target[1]
+            else:
+                raise ValueError(
+                    f"Missing target for {head} at {resolution} bp "
+                    f"(available target resolutions: {sorted(target)})"
+                )
         if resolution == 128 and target.shape[axis] == 128 * output.shape[axis]:
-            # Sum experimental counts before normalization and RNA squashing.
-            target = target.unflatten(axis, (output.shape[axis], 128)).sum(dim=axis)
+            # Sum experimental counts in float32 before normalization and RNA squashing.
+            target = target.unflatten(axis, (output.shape[axis], 128)).sum(
+                dim=axis, dtype=torch.float32
+            )
         if target.shape != output.shape:
             raise ValueError(f"{head} at {resolution} bp: target {target.shape} != output {output.shape}")
 
@@ -364,12 +395,27 @@ class AlphaGenomeLoss(nn.Module):
             # Fallback: No scaling (for splice heads, or if model not provided)
             scaled_target = target
 
+        seq_len = output.shape[axis]
+        if isinstance(self.multinomial_resolution, dict):
+            res_key = resolution if resolution is not None else 1
+            if res_key not in self.multinomial_resolution:
+                raise ValueError(
+                    f"multinomial_resolution dict is missing resolution {res_key} for {head}"
+                )
+            mn_res = self.multinomial_resolution[res_key]
+        elif self.multinomial_resolution is not None:
+            # An explicit int >= seq_len at this resolution (e.g. legacy 128 on
+            # short 128bp outputs, or seq_len for 1 segment) clamps to 1 segment.
+            mn_res = min(seq_len, self.multinomial_resolution)
+        else:
+            mn_res = None
+
         # Profile heads use multinomial loss on scaled values
         result = losses.multinomial_loss(
             y_true=scaled_target,  # Now scaled!
             y_pred=output,         # Already scaled from forward pass
             mask=mask,
-            multinomial_resolution=self.multinomial_resolution,
+            multinomial_resolution=mn_res,
             resolution=resolution or 1,
             num_segments=self.num_segments,
             positional_weight=self.positional_weight,

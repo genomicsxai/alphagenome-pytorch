@@ -971,15 +971,44 @@ def _restore_default_resolutions(args, path: Path) -> None:
     """Use the saved head layout on resume unless explicitly overridden."""
     if not getattr(args, "defaulted_resolutions", None):
         return
-    # Read shapes and metadata only, without allocating the model/optimizer.
-    checkpoint = torch.load(path, map_location="meta", weights_only=True)
-    saved = checkpoint.get("resolutions") or checkpoint.get("metadata", {}).get("resolutions")
+    # Read shapes and metadata only, without allocating tensor storage.
+    # Match load_checkpoint/load_delta_checkpoint (weights_only=False) so valid
+    # checkpoints carrying non-allowlisted scalars/metadata can still resume.
+    checkpoint = torch.load(path, map_location="meta", weights_only=False)
+    if not isinstance(checkpoint, dict):
+        return
+    meta = checkpoint.get("metadata")
+    meta_dict = meta if isinstance(meta, dict) else {}
+    saved = checkpoint.get("resolutions") or meta_dict.get("resolutions")
+    if not saved:
+        tc = checkpoint.get("transfer_config")
+        new_heads = tc.get("new_heads") if isinstance(tc, dict) else None
+        if isinstance(new_heads, dict):
+            saved = {
+                name: head_cfg["resolutions"]
+                for name, head_cfg in new_heads.items()
+                if isinstance(head_cfg, dict) and head_cfg.get("resolutions")
+            }
     if not saved:
         return
+    saved_modalities: set[str] | None = None
+    if not isinstance(saved, dict):
+        raw_mod = checkpoint.get("modality") or meta_dict.get("modality")
+        if isinstance(raw_mod, str):
+            saved_modalities = {raw_mod}
+        elif isinstance(raw_mod, (list, tuple, set)):
+            saved_modalities = {str(m) for m in raw_mod}
     for modality in args.defaulted_resolutions:
-        values = saved.get(modality) if isinstance(saved, dict) else saved
+        if isinstance(saved, dict):
+            values = saved.get(modality)
+        elif saved_modalities is not None:
+            values = saved if modality in saved_modalities else None
+        elif len(args.modality_resolutions) == 1:
+            values = saved
+        else:
+            values = None
         if values:
-            args.modality_resolutions[modality] = tuple(values)
+            args.modality_resolutions[modality] = tuple(int(r) for r in values)
     update_global_resolutions(args)
 
 

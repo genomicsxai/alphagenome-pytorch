@@ -103,3 +103,27 @@ class TestComputeTrackMeansStrandPair:
                 resolution=1,
                 strand_pair_groups=bad_groups,
             )
+
+    def test_rejects_negative_track_mean_and_falls_back_on_all_zero(self, tmp_path):
+        chrom = "chrFake"
+        bed_path = str(tmp_path / "regions.bed")
+        with open(bed_path, "w") as f:
+            f.write(f"{chrom}\t1024\t3072\n")
+
+        # All-zero track falls back to 1.0 without divide-by-zero warning.
+        zero_bw = str(tmp_path / "zero.bw")
+        bw = pyBigWig.open(zero_bw, "w")
+        bw.addHeader([(chrom, 4096)])
+        bw.addEntries([chrom], [2000], ends=[2010], values=[0.0])
+        bw.close()
+        means = compute_track_means([zero_bw], bed_path, sequence_length=2048, resolution=1)
+        torch.testing.assert_close(means, torch.tensor([[1.0]]))
+
+        # Negative track mean raises ValueError.
+        neg_bw = str(tmp_path / "neg.bw")
+        bw = pyBigWig.open(neg_bw, "w")
+        bw.addHeader([(chrom, 4096)])
+        bw.addEntries([chrom], [2000], ends=[2010], values=[-2.0])
+        bw.close()
+        with pytest.raises(ValueError, match="Invalid nonzero means"):
+            compute_track_means([neg_bw], bed_path, sequence_length=2048, resolution=1)

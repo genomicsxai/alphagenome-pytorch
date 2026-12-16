@@ -737,11 +737,15 @@ def postprocess_args(
         return data
 
     def _parse_resolutions_value(value: Any, context: str) -> tuple[int, ...]:
+        if isinstance(value, bool):
+            parser.error(f"Invalid resolutions for {context}: {value!r}")
         if isinstance(value, int):
             parsed = (int(value),)
         elif isinstance(value, str):
             parsed = tuple(int(r.strip()) for r in value.split(",") if r.strip())
         elif isinstance(value, (list, tuple)):
+            if any(isinstance(r, bool) for r in value):
+                parser.error(f"Invalid resolutions for {context}: {value!r}")
             parsed = tuple(int(r) for r in value)
         else:
             parser.error(f"Invalid resolutions for {context}: {value!r}")
@@ -1057,12 +1061,17 @@ def postprocess_args(
             if "bigwig" not in spec or not spec["bigwig"]:
                 parser.error(f"No bigwig files specified for modality '{modality}'")
             args.modality_to_bigwigs[modality] = list(spec["bigwig"])
-        defaults = (1,) if modality in SPLICE_MODALITIES else MODALITY_CONFIGS[modality].resolutions
-        selected = spec.get("resolutions", requested_resolutions or defaults)
-        if args.mode == "encoder-only":
-            selected = (128,)
-        elif requested_resolutions is None and "resolutions" not in spec:
-            args.defaulted_resolutions.append(modality)
+        if modality in SPLICE_MODALITIES:
+            selected = spec.get("resolutions", (1,))
+            if args.mode == "encoder-only":
+                selected = (128,)
+        else:
+            defaults = MODALITY_CONFIGS[modality].resolutions
+            selected = spec.get("resolutions", requested_resolutions or defaults)
+            if args.mode == "encoder-only":
+                selected = (128,)
+            elif requested_resolutions is None and "resolutions" not in spec:
+                args.defaulted_resolutions.append(modality)
         args.modality_resolutions[modality] = selected
         args.modality_weight_dict[modality] = float(spec.get("task_weight", 1.0))
         if modality in SPLICE_MODALITIES:

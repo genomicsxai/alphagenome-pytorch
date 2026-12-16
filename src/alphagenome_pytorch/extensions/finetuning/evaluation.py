@@ -261,10 +261,8 @@ def evaluate_split(
         n_batches += 1
 
         for res in resolutions:
-            if res in exp_preds:
-                preds_by_res[res].append(exp_preds[res].float().cpu().numpy())
-            if res in targets_dict:
-                targets_by_res[res].append(targets_dict[res].numpy())
+            preds_by_res[res].append(exp_preds[res].float().cpu().numpy())
+            targets_by_res[res].append(targets_dict[res].numpy())
 
     all_preds = {r: np.concatenate(v, axis=0) for r, v in preds_by_res.items() if v}
     all_targets = {

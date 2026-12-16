@@ -113,6 +113,153 @@ class TestAlphaGenomeLoss:
         assert 'atac_loss' in result
         assert 'dnase_loss' in result
 
+    @pytest.mark.parametrize("channels_last", [True, False])
+    def test_dual_resolution_sums_both_heads_and_pools_raw_targets(self, channels_last):
+        """AlphaGenomeLoss sums 1bp + 128bp losses and pools raw 1bp counts before scaling."""
+        from alphagenome_pytorch.heads import GenomeTracksHead
+        from alphagenome_pytorch.losses import multinomial_loss
+
+        torch.manual_seed(0)
+        means = torch.tensor([[0.25, 0.75]])
+        head = GenomeTracksHead(4, 2, num_organisms=1, track_means=means, apply_squashing=True)
+        model = nn.Module()
+        model.heads = nn.ModuleDict({"rna_seq": head})
+
+        raw = torch.rand(1, 2048, 2) + 0.1
+        fine = (torch.rand(1, 2048, 2) + 0.1)
+        coarse = (torch.rand(1, 16, 2) + 0.1)
+
+        def fmt(t):
+            return t if channels_last else t.transpose(1, 2).contiguous()
+
+        fine_in = fmt(fine).requires_grad_(True)
+        coarse_in = fmt(coarse).requires_grad_(True)
+        org = torch.tensor([0])
+
+        criterion = AlphaGenomeLoss(model=model, heads=["rna_seq"])
+        out = criterion(
+            {"rna_seq": {1: fine_in, 128: coarse_in}},
+            {"rna_seq": fmt(raw)},
+            org,
+        )
+        out["loss"].backward()
+
+        assert fine_in.grad is not None and fine_in.grad.abs().sum() > 0
+        assert coarse_in.grad is not None and coarse_in.grad.abs().sum() > 0
+
+        # Compare against manual per-resolution multinomial loss in model space.
+        mask = torch.ones(1, 1, 2, dtype=torch.bool)
+        tgt_1 = head.scale(raw, org, resolution=1, channels_last=True)
+        tgt_128 = head.scale(raw.view(1, 16, 128, 2).sum(dim=2), org, resolution=128, channels_last=True)
+        expected = (
+            multinomial_loss(y_true=tgt_1, y_pred=fine, mask=mask, resolution=1, positional_weight=5.0)["loss"]
+            + multinomial_loss(y_true=tgt_128, y_pred=coarse, mask=mask, resolution=128, positional_weight=5.0)["loss"]
+        )
+        torch.testing.assert_close(out["loss"], expected, rtol=1e-5, atol=1e-6)
+
+    def test_128bp_pooling_accumulates_in_float32(self):
+        """1bp->128bp sum pooling must not overflow float16 targets."""
+        from alphagenome_pytorch.heads import GenomeTracksHead
+
+        head = GenomeTracksHead(4, 2, num_organisms=1, track_means=torch.tensor([[1.0, 1.0]]))
+        model = nn.Module()
+        model.heads = nn.ModuleDict({"atac": head})
+
+        # 600 * 128 = 76800 > float16 max (65504); fp16 accumulation would overflow to inf/NaN.
+        raw_fp16 = torch.full((1, 2048, 2), 600.0, dtype=torch.float16)
+        raw_fp32 = raw_fp16.float()
+        preds = {1: torch.full((1, 2048, 2), 1.0), 128: torch.full((1, 16, 2), 1.0)}
+        org = torch.tensor([0])
+
+        criterion = AlphaGenomeLoss(model=model, heads=["atac"])
+        loss_fp16 = criterion({"atac": preds}, {"atac": raw_fp16}, org)["loss"]
+        loss_fp32 = criterion({"atac": preds}, {"atac": raw_fp32}, org)["loss"]
+        assert torch.isfinite(loss_fp16)
+        torch.testing.assert_close(loss_fp16, loss_fp32, rtol=1e-5, atol=1e-5)
+
+    def test_explicit_multinomial_resolution_handles_dual_resolution(self):
+        """Legacy int multinomial_resolution clamps at coarse heads; dict sets per-res."""
+        from alphagenome_pytorch.heads import GenomeTracksHead
+
+        head = GenomeTracksHead(4, 2, num_organisms=1)
+        model = nn.Module()
+        model.heads = nn.ModuleDict({"atac": head})
+        preds = {1: torch.rand(1, 2048, 2) + 0.1, 128: torch.rand(1, 16, 2) + 0.1}
+        raw = torch.rand(1, 2048, 2) + 0.1
+        org = torch.tensor([0])
+
+        # Legacy int 128 > 16 coarse bins -> clamps coarse head to 1 segment instead of crashing.
+        loss_int = AlphaGenomeLoss(model=model, heads=["atac"], multinomial_resolution=128)
+        res_int = loss_int({"atac": preds}, {"atac": raw}, org)["loss"]
+        assert torch.isfinite(res_int)
+
+        # Dict form selects exact per-resolution segment sizes.
+        loss_dict = AlphaGenomeLoss(model=model, heads=["atac"], multinomial_resolution={1: 128, 128: 16})
+        res_dict = loss_dict({"atac": preds}, {"atac": raw}, org)["loss"]
+        torch.testing.assert_close(res_int, res_dict)
+
+        # Non-dividing value strictly smaller than seq_len still raises.
+        loss_bad = AlphaGenomeLoss(model=model, heads=["atac"], multinomial_resolution=3)
+        with pytest.raises(ValueError, match="divisible"):
+            loss_bad({"atac": preds}, {"atac": raw}, org)
+
+    @pytest.mark.parametrize("bad_segments", [0, -1, True])
+    def test_init_rejects_invalid_num_segments(self, bad_segments):
+        with pytest.raises(ValueError, match="num_segments"):
+            AlphaGenomeLoss(num_segments=bad_segments)
+
+    def test_missing_dict_target_or_prediction_raises_value_error(self):
+        preds = {1: torch.rand(1, 256, 2) + 0.1, 128: torch.rand(1, 2, 2) + 0.1}
+        org = torch.tensor([0])
+        criterion = AlphaGenomeLoss(heads=["atac"])
+
+        with pytest.raises(ValueError, match="Missing target"):
+            criterion({"atac": preds}, {"atac": {128: torch.rand(1, 2, 2)}}, org)
+
+        with pytest.raises(ValueError, match="Missing prediction"):
+            criterion({"atac": {128: preds[128]}}, {"atac": {1: torch.rand(1, 256, 2)}}, org)
+
+    def test_single_track_ncl_with_explicit_mask(self):
+        """1-track NCL tensors with (B, 1, 1) mask should not be misclassified as NLC."""
+        from alphagenome_pytorch.heads import GenomeTracksHead
+
+        head = GenomeTracksHead(4, 1, num_organisms=1)
+        model = nn.Module()
+        model.heads = nn.ModuleDict({"atac": head})
+        preds = {1: torch.rand(1, 1, 256) + 0.1, 128: torch.rand(1, 1, 2) + 0.1}
+        raw = torch.rand(1, 1, 256) + 0.1
+        mask = torch.ones(1, 1, 1, dtype=torch.bool)
+        criterion = AlphaGenomeLoss(model=model, heads=["atac"])
+        res = criterion({"atac": preds}, {"atac": raw}, torch.tensor([0]), masks={"atac": mask})
+        assert torch.isfinite(res["loss"])
+
+    def test_dual_resolution_gene_lfc_applies_only_at_1bp(self):
+        """Gene LFC term is added once (1bp only) when both 1bp and 128bp heads are present."""
+        from alphagenome_pytorch.heads import GenomeTracksHead
+
+        head = GenomeTracksHead(4, 2, num_organisms=1)
+        model = nn.Module()
+        model.heads = nn.ModuleDict({"rna_seq": head})
+        preds = {1: torch.rand(1, 256, 2) + 0.1, 128: torch.rand(1, 2, 2) + 0.1}
+        raw = torch.rand(1, 256, 2) + 0.1
+        gene_mask = torch.zeros(1, 256, 2, 1, dtype=torch.bool)
+        gene_mask[:, 10:50, 0, 0] = True
+        org = torch.tensor([0])
+
+        loss_base = AlphaGenomeLoss(model=model, heads=["rna_seq"])
+        loss_gene = AlphaGenomeLoss(
+            model=model, heads=["rna_seq"],
+            gene_loss_weights={"rna_seq": 0.1},
+            track_strands={"rna_seq": "+-"},
+        )
+        base_val = loss_base({"rna_seq": preds}, {"rna_seq": raw}, org)["loss"]
+        with_gene = loss_gene({"rna_seq": preds}, {"rna_seq": raw}, org, gene_mask=gene_mask)["loss"]
+
+        # Compare delta against 1bp-only gene LFC delta.
+        base_1 = loss_base({"rna_seq": {1: preds[1]}}, {"rna_seq": {1: raw}}, org)["loss"]
+        gene_1 = loss_gene({"rna_seq": {1: preds[1]}}, {"rna_seq": {1: raw}}, org, gene_mask=gene_mask)["loss"]
+        torch.testing.assert_close(with_gene - base_val, gene_1 - base_1, rtol=1e-5, atol=1e-6)
+
 
 @pytest.mark.unit
 class TestSpliceLoss:

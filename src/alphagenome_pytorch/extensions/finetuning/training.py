@@ -1023,6 +1023,7 @@ def compute_finetuning_loss(
     device: torch.device,
     channels_last: bool = True,
     *,
+    count_weight: float = 1.0,
     gene_mask: Tensor | None = None,
     gene_loss_weight: float = 0.0,
     gene_cross_track_weight: float = 5.0,
@@ -1090,6 +1091,7 @@ def compute_finetuning_loss(
             mask=mask,
             resolution=res, num_segments=num_segments, min_segment_size=min_segment_size,
             positional_weight=positional_weight,
+            count_weight=count_weight,
             channels_last=channels_last,
         )
 
@@ -1141,14 +1143,29 @@ def compute_finetuning_loss(
     return total_loss, loss_dict
 
 
-def _scaled_profiles(head, embeddings, organism_idx, targets):
-    """Put both sides of the single-head objective in model space."""
-    predictions = head(embeddings, organism_idx, return_scaled=True)
+def _scale_targets(head, organism_idx, targets):
+    """Scale experimental targets into model space for the single-head helpers."""
     module = getattr(head, "module", head)
-    return predictions, {
+    return {
         res: module.scale(value, organism_idx, resolution=res)
         for res, value in targets.items()
     }
+
+
+def _resolve_epoch_resolutions(
+    resolutions: tuple[int, ...] | None,
+    resolution_weights: dict[int, float],
+) -> tuple[tuple[int, ...], dict[int, float]]:
+    """Validate and align ``resolutions`` with ``resolution_weights``."""
+    if resolutions is None:
+        resolved = tuple(resolution_weights.keys())
+    else:
+        resolved = tuple(resolutions)
+    if invalid := (set(resolved) - {1, 128}):
+        raise ValueError(f"Invalid resolutions {invalid}, must be 1 or 128")
+    if missing := [r for r in resolved if r not in resolution_weights]:
+        raise ValueError(f"Missing resolution_weights for requested resolutions: {missing}")
+    return resolved, {r: resolution_weights[r] for r in resolved}
 
 
 def train_epoch(
@@ -1166,6 +1183,7 @@ def train_epoch(
     accumulation_steps: int = 1,
     resolutions: tuple[int, ...] | None = None,
     *,
+    count_weight: float = 1.0,
     gene_loss_weight: float = 0.0,
     gene_cross_track_weight: float = 5.0,
     strand_channel_mask: Tensor | None = None,
@@ -1212,10 +1230,7 @@ def train_epoch(
     n_batches = 0
 
     # Determine which resolutions to use
-    if resolutions is None:
-        resolutions = tuple(resolution_weights.keys())
-    if invalid := (set(resolutions) - {1, 128}):
-        raise ValueError(f"Invalid resolutions {invalid}, must be 1 or 128")
+    resolutions, active_weights = _resolve_epoch_resolutions(resolutions, resolution_weights)
 
     if gene_loss_weight > 0 and strand_channel_mask is None:
         raise ValueError(
@@ -1251,23 +1266,25 @@ def train_epoch(
             # Only get embeddings for requested resolutions (1bp is 128x larger than 128bp)
             embeddings_dict = _extract_embeddings(outputs, resolutions)
 
-            # Forward through head
-            predictions, targets_dict = _scaled_profiles(head, embeddings_dict, organism_idx, targets_dict)
+            # Forward through head (model space)
+            predictions = head(embeddings_dict, organism_idx, return_scaled=True)
 
-            # Compute loss
-            loss, _ = compute_finetuning_loss(
-                num_segments=num_segments, min_segment_size=min_segment_size,
-                predictions=predictions,
-                targets=targets_dict,
-                resolution_weights=resolution_weights,
-                positional_weight=positional_weight,
-                device=device,
-                channels_last=True,
-                gene_mask=gene_mask,
-                gene_loss_weight=gene_loss_weight,
-                gene_cross_track_weight=gene_cross_track_weight,
-                strand_channel_mask=strand_channel_mask,
-            )
+        # Scale targets and compute loss outside autocast (matches multihead/DDP loops)
+        targets_scaled = _scale_targets(head, organism_idx, targets_dict)
+        loss, _ = compute_finetuning_loss(
+            num_segments=num_segments, min_segment_size=min_segment_size,
+            predictions=predictions,
+            targets=targets_scaled,
+            resolution_weights=active_weights,
+            positional_weight=positional_weight,
+            count_weight=count_weight,
+            device=device,
+            channels_last=True,
+            gene_mask=gene_mask,
+            gene_loss_weight=gene_loss_weight,
+            gene_cross_track_weight=gene_cross_track_weight,
+            strand_channel_mask=strand_channel_mask,
+        )
 
         # Scale loss for gradient accumulation
         scaled_loss = loss / accumulation_steps
@@ -1310,6 +1327,7 @@ def validate(
     resolutions: tuple[int, ...] | None = None,
     organism: int = 0,
     *,
+    count_weight: float = 1.0,
     num_segments: int | None = None,
     min_segment_size: int | None = None,
 ) -> float:
@@ -1336,10 +1354,7 @@ def validate(
     n_batches = 0
 
     # Determine which resolutions to use
-    if resolutions is None:
-        resolutions = tuple(resolution_weights.keys())
-    if invalid := (set(resolutions) - {1, 128}):
-        raise ValueError(f"Invalid resolutions {invalid}, must be 1 or 128")
+    resolutions, active_weights = _resolve_epoch_resolutions(resolutions, resolution_weights)
 
     # Set up autocast context (bfloat16 on CUDA, no-op on CPU)
     if use_amp and device.type == "cuda":
@@ -1359,17 +1374,19 @@ def validate(
                 # Only get embeddings for requested resolutions
                 embeddings_dict = _extract_embeddings(outputs, resolutions)
 
-                predictions, targets_dict = _scaled_profiles(head, embeddings_dict, organism_idx, targets_dict)
+                predictions = head(embeddings_dict, organism_idx, return_scaled=True)
 
-                loss, _ = compute_finetuning_loss(
-                    num_segments=num_segments, min_segment_size=min_segment_size,
-                    predictions=predictions,
-                    targets=targets_dict,
-                    resolution_weights=resolution_weights,
-                    positional_weight=positional_weight,
-                    device=device,
-                    channels_last=True,
-                )
+            targets_scaled = _scale_targets(head, organism_idx, targets_dict)
+            loss, _ = compute_finetuning_loss(
+                num_segments=num_segments, min_segment_size=min_segment_size,
+                predictions=predictions,
+                targets=targets_scaled,
+                resolution_weights=active_weights,
+                positional_weight=positional_weight,
+                count_weight=count_weight,
+                device=device,
+                channels_last=True,
+            )
 
             total_loss += loss.item()
             n_batches += 1
