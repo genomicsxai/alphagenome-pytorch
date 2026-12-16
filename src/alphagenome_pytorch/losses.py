@@ -4,11 +4,60 @@ Losses for AlphaGenome PyTorch.
 Ported from alphagenome_research.model.losses (JAX implementation).
 """
 
+import math
 from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+
+
+MULTINOMIAL_SEGMENT_BP = 2**17
+
+
+def _compute_multinomial_resolution(
+    seq_len: int,
+    num_segments: int | None = None,
+    min_segment_size: int | None = None,
+    res: int = 1,
+) -> int:
+    """Compute positions per segment for multinomial loss.
+
+    Args:
+        seq_len: Total sequence length (number of positions at this resolution).
+        num_segments: Fixed number of segments, or ``None`` (default) for
+            alphagenome_research's rule: segments of ``2**17 // res``
+            positions (131072 bp), so the segment count grows with length.
+        min_segment_size: Minimum positions per segment (optional).
+        res: Track resolution in bp (only used when ``num_segments`` is None).
+
+    Returns:
+        Resolution (positions per segment). Always divides ``seq_len``.
+    """
+    if seq_len <= 0 or res <= 0:
+        raise ValueError("Sequence length and resolution must be positive")
+    if num_segments is not None and num_segments <= 0:
+        raise ValueError("num_segments must be positive")
+    if min_segment_size is not None and min_segment_size <= 0:
+        raise ValueError("min_segment_size must be positive")
+    if num_segments is None:
+        # alphagenome_research GenomeTracksHead._compute_loss:
+        # multinomial_resolution = 2**17 // resolution.
+        resolution = min(seq_len, max(1, MULTINOMIAL_SEGMENT_BP // res))
+    else:
+        if num_segments <= seq_len and seq_len % num_segments:
+            raise ValueError(f"{num_segments} segments cannot evenly divide {seq_len} output bins")
+        resolution = max(1, seq_len // num_segments)
+
+    if min_segment_size is not None:
+        resolution = min(seq_len, max(resolution, min_segment_size))
+
+    if seq_len % resolution:
+        # The loss reshapes into equal segments; fall back to the greatest common
+        # divisor that tiles the sequence.
+        resolution = math.gcd(seq_len, resolution)
+
+    return resolution
 
 
 def _safe_masked_mean(
@@ -67,7 +116,10 @@ def multinomial_loss(
     y_true: Tensor,
     y_pred: Tensor,
     mask: Tensor,
-    multinomial_resolution: int,
+    multinomial_resolution: int | None = None,
+    resolution: int = 1,
+    num_segments: int | None = None,
+    min_segment_size: int | None = None,
     positional_weight: float,
     count_weight: float = 1.0,
     channels_last: bool = True,
@@ -78,8 +130,10 @@ def multinomial_loss(
         y_true: Target values with shape (..., S, C) if channels_last else (..., C, S).
         y_pred: Model predictions with shape (..., S, C) if channels_last else (..., C, S).
         mask: Boolean mask with shape (..., 1, C) if channels_last else (..., C, 1).
-        multinomial_resolution: Splits input into sub-sequences and computes
-            separate multinomial loss over each sub-sequence.
+        multinomial_resolution: Explicit window in bins, overriding the bp default.
+        resolution: Base pairs per output bin.
+        num_segments: Optional segment count instead of 131072 bp windows.
+        min_segment_size: Optional lower bound in output bins before tiling.
         positional_weight: Weight of the positional loss.
         count_weight: Weight of the count (Poisson) loss. Default 1.0.
         channels_last: If True, assumes (..., S, C). If False, assumes (..., C, S).
@@ -111,6 +165,12 @@ def multinomial_loss(
         mask = mask.transpose(-1, -2).contiguous()
     
     seq_len = y_pred.shape[-2]
+    if multinomial_resolution is None:
+        multinomial_resolution = _compute_multinomial_resolution(
+            seq_len, num_segments, min_segment_size, res=resolution
+        )
+    elif num_segments is not None or min_segment_size is not None or multinomial_resolution <= 0:
+        raise ValueError("Explicit multinomial_resolution must be positive and used alone")
     if seq_len % multinomial_resolution != 0:
         raise ValueError(
             f'{seq_len=} must be divisible by {multinomial_resolution=}.'

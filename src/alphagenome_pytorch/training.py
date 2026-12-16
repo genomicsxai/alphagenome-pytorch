@@ -63,8 +63,9 @@ class AlphaGenomeTrainingConfig:
     eps: float = 1e-8
     
     # Loss configuration
-    multinomial_resolution: int = 128
+    multinomial_resolution: Optional[int] = None
     positional_weight: float = 5.0  # JAX production value (AG_MODEL.md line 321)
+    num_segments: Optional[int] = None
 
 
 # Default per-head loss weights matching upstream JAX `HeadConfig.loss_weight`
@@ -112,10 +113,9 @@ class AlphaGenomeLoss(nn.Module):
             heads it names and leaves the rest at their upstream defaults
             (1.0 for count and splice-site heads, 0.2 for splice junctions).
             Pass `None` to use the defaults unchanged.
-        multinomial_resolution: Resolution for multinomial loss computation. This is the
-            segment size used to divide the sequence for multinomial loss. For JAX parity,
-            use `seq_len` (full sequence as 1 segment) or `seq_len // 8` for 8 segments
-            matching the model specification in their supplemental.
+        multinomial_resolution: Explicit window size in output bins. By default
+            use 131072 bp at each resolution, capped at the sequence length.
+        num_segments: Override the default with a segment count per resolution.
         positional_weight: Weight for positional component of multinomial loss.
             JAX production uses 5.0 (default), matching Borzoi.
     """
@@ -125,11 +125,12 @@ class AlphaGenomeLoss(nn.Module):
         model: Optional[nn.Module] = None,
         heads: Optional[List[str]] = None,
         head_weights: Optional[Dict[str, float]] = None,
-        multinomial_resolution: int = 128,
+        multinomial_resolution: Optional[int] = None,
         positional_weight: float = 5.0,  # JAX production value
         gene_loss_weights: Optional[Dict[str, float]] = None,
         gene_cross_track_weight: float = 5.0,
         track_strands: Optional[Dict[str, Sequence[str]]] = None,
+        num_segments: Optional[int] = None,
     ):
         super().__init__()
         self.model = model
@@ -139,6 +140,9 @@ class AlphaGenomeLoss(nn.Module):
         # unless explicitly overridden), and we never alias/mutate the
         # module-level constant.
         self.head_weights = {**DEFAULT_HEAD_WEIGHTS, **(head_weights or {})}
+        if multinomial_resolution is not None and (num_segments is not None or multinomial_resolution <= 0):
+            raise ValueError("Specify either a positive multinomial_resolution or num_segments")
+        self.num_segments = num_segments
         self.multinomial_resolution = multinomial_resolution
         self.positional_weight = positional_weight
 
@@ -302,17 +306,19 @@ class AlphaGenomeLoss(nn.Module):
             
             return donor_ratios_loss + acceptor_ratios_loss + 0.2 * (accept_total_loss + donor_total_loss)
 
-        # Handle resolution dict outputs (e.g., {1: tensor, 128: tensor})
-        resolution = None
         if isinstance(output, dict):
-            # Use highest resolution available
-            res_keys = [k for k in output.keys() if isinstance(k, int)]
-            if res_keys:
-                resolution = min(res_keys)  # 1bp > 128bp
-                output = output[resolution]
-                if isinstance(target, dict):
-                    target = target[resolution]
+            resolutions = sorted(k for k in output if isinstance(k, int))
+            if not resolutions:
+                raise ValueError(f"No profile predictions for {head}")
+            if isinstance(target, dict) and set(target) - set(resolutions):
+                raise ValueError(f"Missing prediction for a supplied {head} target resolution")
+            return sum(
+                self._profile_loss(head, output[res], target, mask, organism_index, gene_mask, res)
+                for res in resolutions
+            )
+        return self._profile_loss(head, output, target, mask, organism_index, gene_mask, None)
 
+    def _profile_loss(self, head, output, target, mask, organism_index, gene_mask, resolution):
         # Default mask if not provided
         # Loss functions expect mask to match data format
         if mask is None:
@@ -341,6 +347,15 @@ class AlphaGenomeLoss(nn.Module):
         if head == 'contact_maps':
             return losses.mse(y_pred=output, y_true=target, mask=mask)
 
+        axis = -2 if is_channels_last else -1
+        if isinstance(target, dict):
+            target = target[resolution] if resolution in target else target[1]
+        if resolution == 128 and target.shape[axis] == 128 * output.shape[axis]:
+            # Sum experimental counts before normalization and RNA squashing.
+            target = target.unflatten(axis, (output.shape[axis], 128)).sum(dim=axis)
+        if target.shape != output.shape:
+            raise ValueError(f"{head} at {resolution} bp: target {target.shape} != output {output.shape}")
+
         # For genome track heads: Scale targets to model space
         if self.model is not None and hasattr(self.model, 'heads') and head in self.model.heads and resolution is not None:
             head_module = self.model.heads[head]
@@ -355,6 +370,8 @@ class AlphaGenomeLoss(nn.Module):
             y_pred=output,         # Already scaled from forward pass
             mask=mask,
             multinomial_resolution=self.multinomial_resolution,
+            resolution=resolution or 1,
+            num_segments=self.num_segments,
             positional_weight=self.positional_weight,
             channels_last=is_channels_last,
         )

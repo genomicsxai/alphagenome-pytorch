@@ -145,7 +145,11 @@ from alphagenome_pytorch.extensions.finetuning.transfer import (
     load_pretrained_head_weights,
 )
 
-from alphagenome_pytorch.extensions.finetuning.args import parse_args, SPLICE_MODALITIES
+from alphagenome_pytorch.extensions.finetuning.args import (
+    SPLICE_MODALITIES,
+    parse_args,
+    update_global_resolutions,
+)
 
 # =============================================================================
 # Utilities
@@ -963,6 +967,22 @@ def create_model(
 # =============================================================================
 
 
+def _restore_default_resolutions(args, path: Path) -> None:
+    """Use the saved head layout on resume unless explicitly overridden."""
+    if not getattr(args, "defaulted_resolutions", None):
+        return
+    # Read shapes and metadata only, without allocating the model/optimizer.
+    checkpoint = torch.load(path, map_location="meta", weights_only=True)
+    saved = checkpoint.get("resolutions") or checkpoint.get("metadata", {}).get("resolutions")
+    if not saved:
+        return
+    for modality in args.defaulted_resolutions:
+        values = saved.get(modality) if isinstance(saved, dict) else saved
+        if values:
+            args.modality_resolutions[modality] = tuple(values)
+    update_global_resolutions(args)
+
+
 def main(args: argparse.Namespace | None = None) -> None:
     """Main training function."""
     if args is None:
@@ -1005,6 +1025,8 @@ def main(args: argparse.Namespace | None = None) -> None:
                 print("Auto-resume: no checkpoint found, starting fresh")
     elif args.resume and args.resume.lower() != "none":
         resume_path = Path(args.resume)
+    if resume_path and resume_path.exists():
+        _restore_default_resolutions(args, resume_path)
 
     # Create datasets
     train_dataset, val_dataset, modality_track_names, modality_resolutions = create_datasets(args, rank)

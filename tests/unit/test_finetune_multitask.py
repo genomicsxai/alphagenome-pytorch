@@ -697,3 +697,29 @@ class TestCreateDatasetsAugmentation:
         with pytest.raises(SystemExit):
             self._args(monkeypatch, mock_data_dir, "--augment-shift-bp", "100",
                        "--sequence-parallel")
+
+
+@pytest.mark.parametrize("delta", [False, True])
+def test_assay_defaults_and_checkpoint_override(tmp_path, delta):
+    from alphagenome_pytorch.extensions.finetuning.runner import _restore_default_resolutions
+
+    argv = _required_cli_args()[1:] + [
+        "--modality", "atac", "--bigwig", "atac.bw",
+        "--modality", "chip_tf", "--bigwig", "tf.bw",
+    ]
+    args = parse_args(argv)
+    assert args.modality_resolutions == {"atac": (1, 128), "chip_tf": (128,)}
+    path = tmp_path / "old.delta.pth"
+    metadata = {"resolutions": {"atac": (1,), "chip_tf": (128,)}}
+    torch.save({"metadata": metadata} if delta else metadata, path)
+    _restore_default_resolutions(args, path)
+    assert args.modality_resolutions["atac"] == (1,)
+    explicit = parse_args(argv + ["--resolutions", "128"])
+    _restore_default_resolutions(explicit, path)
+    assert explicit.modality_resolutions["atac"] == (128,)
+
+
+@pytest.mark.parametrize("count", [0, -1, 3])
+def test_invalid_segment_count(count):
+    with pytest.raises(ValueError, match="segments"):
+        _compute_multinomial_resolution(131072, num_segments=count)

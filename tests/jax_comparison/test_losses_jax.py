@@ -357,3 +357,48 @@ class TestCrossEntropyLossEquivalence:
         np.testing.assert_almost_equal(
             float(jax_result), torch_result.item(), decimal=5
         )
+
+
+@pytest.mark.parametrize("channels_last", [True, False])
+def test_dual_resolution_objective_and_gradients(jax_losses, torch, channels_last):
+    """Compare both profile gradients, including pooling and scaled RNA targets."""
+    import jax
+    from alphagenome_pytorch.heads import GenomeTracksHead
+    from alphagenome_pytorch.training import AlphaGenomeLoss
+    from alphagenome_research.model.heads import targets_scaling
+
+    rng = np.random.default_rng(42)
+    raw = rng.random((1, 2**17, 2), dtype=np.float32)
+    means = np.array([[0.25, 0.75]], dtype=np.float32)
+    fine = rng.random(raw.shape, dtype=np.float32) + 0.1
+    coarse = rng.random((1, 1024, 2), dtype=np.float32) + 0.1
+
+    def reference(x, y):
+        total = 0.
+        for res, pred in [(1, x), (128, y)]:
+            counts = jnp.asarray(raw).reshape(1, -1, res, 2).sum(axis=2)
+            scaled = targets_scaling(counts, jnp.asarray(means), res, True)
+            total += jax_losses.multinomial_loss(
+                y_pred=pred, y_true=scaled, mask=jnp.ones((1, 1, 2), dtype=bool),
+                positional_weight=5., multinomial_resolution=2**17 // res,
+            )["loss"]
+        return total
+
+    expected, grads = jax.value_and_grad(reference, argnums=(0, 1))(fine, coarse)
+    model = torch.nn.Module()
+    model.heads = torch.nn.ModuleDict({"rna_seq": GenomeTracksHead(
+        4, 2, num_organisms=1, track_means=torch.tensor(means), apply_squashing=True,
+    )})
+    criterion = AlphaGenomeLoss(model=model, heads=["rna_seq"])
+
+    def layout(x):
+        return x if channels_last else x.transpose(0, 2, 1)
+
+    preds = {r: torch.tensor(layout(v), requires_grad=True) for r, v in [(1, fine), (128, coarse)]}
+    actual = criterion({"rna_seq": preds}, {"rna_seq": torch.tensor(layout(raw))},
+                       torch.tensor([0]))["loss"]
+    actual.backward()
+    np.testing.assert_allclose(actual.item(), expected, rtol=1e-5)
+    for res, grad in zip((1, 128), grads):
+        np.testing.assert_allclose(preds[res].grad.numpy(), layout(np.asarray(grad)),
+                                   rtol=1e-4, atol=1e-8)

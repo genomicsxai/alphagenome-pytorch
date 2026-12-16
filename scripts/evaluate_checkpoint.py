@@ -79,6 +79,7 @@ from alphagenome_pytorch.extensions.finetuning.checkpointing import (
     load_finetuned_model as _load_finetuned_model,
     select_organism_index,
 )
+from alphagenome_pytorch.extensions.finetuning.args import add_profile_loss_arguments
 from alphagenome_pytorch.extensions.finetuning.datasets import GenomicDataset
 from alphagenome_pytorch.extensions.finetuning.evaluation import (
     collect_targets,
@@ -918,6 +919,7 @@ def parse_args() -> argparse.Namespace:
     )
 
     # Options
+    add_profile_loss_arguments(p)
     p.add_argument(
         "--resolutions",
         default=None,
@@ -1150,6 +1152,8 @@ def main() -> None:
             ft_preds, targets, loss = evaluate_split(
                 model, modality, loader, device, resolutions,
                 organism_index=organism_index,
+                positional_weight=args.positional_weight, count_weight=args.count_weight,
+                num_segments=args.num_segments, min_segment_size=args.min_segment_size,
             )
             log.info("Loss: %.4f", loss)
 
@@ -1367,6 +1371,8 @@ def main() -> None:
         ft_region_preds, region_targets, _ = evaluate_split(
             model, modality, region_loader, device, resolutions,
             organism_index=organism_index,
+            positional_weight=args.positional_weight, count_weight=args.count_weight,
+            num_segments=args.num_segments, min_segment_size=args.min_segment_size,
         )
 
         # Native predictions on regions

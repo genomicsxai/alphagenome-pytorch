@@ -1111,11 +1111,13 @@ def compute_track_means(
 
     # Compute nonzero_mean per track
     # Use 1.0 as fallback if no nonzero values found (shouldn't happen normally)
-    track_means = np.where(
-        track_nonzero_counts > 0,
-        track_nonzero_sums / track_nonzero_counts,
-        1.0,
+    track_means = np.divide(
+        track_nonzero_sums, track_nonzero_counts,
+        out=np.ones_like(track_nonzero_sums), where=track_nonzero_counts > 0,
     )
+    invalid = ~np.isfinite(track_means) | (track_means <= 0)
+    if invalid.any():
+        raise ValueError(f"Invalid nonzero means for tracks {np.flatnonzero(invalid).tolist()}")
 
     if strand_pair_groups is not None:
         seen: set[int] = set()

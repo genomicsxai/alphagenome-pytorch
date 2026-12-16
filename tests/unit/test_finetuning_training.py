@@ -271,35 +271,19 @@ class TestComputeFinetuningLoss:
             loss_dict["loss_128bp"].item(), rel=1e-5
         )
 
-    def test_loss_skips_missing_resolutions(self):
-        """Test loss computation skips resolutions not in predictions."""
-        # NLC format: (B, S, C)
-        predictions = {128: torch.randn(2, 3, 256).abs()}
-        targets = {128: torch.randn(2, 3, 256).abs()}
-        # Request both resolutions but only 128 is present
-        resolution_weights = {1: 1.0, 128: 1.0}
-        device = torch.device("cpu")
-
-        loss, loss_dict = compute_finetuning_loss(
-            predictions=predictions,
-            targets=targets,
-            resolution_weights=resolution_weights,
-            positional_weight=5.0,
-            device=device,
-        )
-
-        # Should only have 128bp loss
-        assert "loss_128bp" in loss_dict
-        assert "loss_1bp" not in loss_dict
+    def test_loss_rejects_missing_resolutions(self):
+        tracks = {128: torch.rand(2, 3, 256)}
+        with pytest.raises(KeyError, match="1"):
+            compute_finetuning_loss(
+                tracks, tracks, {1: 1.0, 128: 1.0}, 5.0, torch.device("cpu")
+            )
 
     def test_dynamic_multinomial_resolution(self):
         """Test that multinomial_resolution is computed dynamically from seq_len."""
         # NLC format: (B, S, C)
-        # Sequence length 256: multinomial_resolution should be 256 // 8 = 32
         predictions_256 = {128: torch.randn(2, 256, 3).abs()}
         targets_256 = {128: torch.randn(2, 256, 3).abs()}
 
-        # Sequence length 64: multinomial_resolution should be 64 // 8 = 8
         predictions_64 = {128: torch.randn(2, 64, 3).abs()}
         targets_64 = {128: torch.randn(2, 64, 3).abs()}
 
@@ -368,3 +352,49 @@ class TestModalityConfigs:
         """Test that config.name matches the dict key."""
         for key, config in MODALITY_CONFIGS.items():
             assert config.name == key, f"Config name '{config.name}' doesn't match key '{key}'"
+
+
+def test_epoch_helpers_use_model_space_and_both_heads():
+    from alphagenome_pytorch.extensions.finetuning.training import train_epoch, validate
+    from alphagenome_pytorch.heads import GenomeTracksHead
+    from alphagenome_pytorch.training import AlphaGenomeLoss
+
+    class Trunk(torch.nn.Module):
+        def forward(self, x, organism_idx, **kwargs):
+            return {"embeddings_1bp": x, "embeddings_128bp": x[:, :, ::128]}
+
+    model = Trunk()
+    head = GenomeTracksHead(2, 1, num_organisms=1, track_means=torch.tensor([[0.25]]))
+    model.heads = torch.nn.ModuleDict({"atac": head})
+    x = torch.rand(1, 2, 512)
+    counts = torch.rand(1, 512, 1)
+    batch = [(x, {1: counts, 128: counts.view(1, 4, 128, 1).sum(2)})]
+    org = torch.tensor([0])
+    preds = head({1: x, 128: x[:, :, ::128]}, org, return_scaled=True)
+    criterion = AlphaGenomeLoss(model, heads=["atac"], num_segments=2)
+    expected = criterion({"atac": preds}, {"atac": counts}, org)["loss"].item()
+    # Keep parameters fixed, but verify that each projection gets a gradient.
+    grads = {}
+    for res, layer in head.convs.items():
+        def save_gradient(grad, key=res):
+            grads[key] = grad.detach().abs().sum()
+        next(layer.parameters()).register_hook(save_gradient)
+    optimizer = torch.optim.SGD(head.parameters(), lr=0.)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.)
+    options = dict(device=torch.device("cpu"), resolution_weights={1: 1., 128: 1.},
+                   positional_weight=5., num_segments=2)
+    training = train_epoch(model, head, batch, optimizer, scheduler, epoch=1, log_every=1, **options)
+    validation = validate(model, head, batch, **options)
+    assert set(grads) == {"1", "128"}
+    assert all(value > 0 for value in grads.values())
+    assert training == pytest.approx(expected)
+    assert validation == pytest.approx(expected)
+
+
+def test_target_scaling_small_and_padded_means():
+    from alphagenome_pytorch.heads import targets_scaling
+
+    means = torch.tensor([[1e-9, 0.]])
+    counts = means[:, None, :]
+    scaled = targets_scaling(counts, means, resolution=1, apply_squashing=False)
+    torch.testing.assert_close(scaled, torch.tensor([[[1., 0.]]]))
