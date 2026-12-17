@@ -129,6 +129,7 @@ from alphagenome_pytorch.extensions.finetuning import (
 )
 from alphagenome_pytorch.extensions.finetuning.adapters import get_adapter_params
 from alphagenome_pytorch.extensions.finetuning.datasets import resolve_rc_strand_pairs
+from alphagenome_pytorch.extensions.finetuning.training import _resolve_sp_num_segments
 from alphagenome_pytorch.extensions.finetuning.checkpointing import (
     compute_base_model_weights_hash_from_file,
     save_checkpoint, load_checkpoint, save_delta_checkpoint,
@@ -1265,6 +1266,7 @@ def main(args: argparse.Namespace | None = None) -> None:
                 rank,
             )
         else:
+            _resolve_sp_num_segments(args.num_segments, world_size)
             sequence_parallel = SequenceParallelism(
                 overlap_highres=args.overlap_highres,
                 overlap_lowres=args.overlap_highres // 128,

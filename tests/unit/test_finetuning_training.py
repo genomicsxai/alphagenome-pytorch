@@ -444,3 +444,105 @@ def test_target_scaling_small_and_padded_means():
     counts = means[:, None, :]
     scaled = targets_scaling(counts, means, resolution=1, apply_squashing=False)
     torch.testing.assert_close(scaled, torch.tensor([[[1., 0.]]]))
+
+
+@pytest.mark.unit
+def test_resolve_sp_num_segments():
+    from alphagenome_pytorch.extensions.finetuning.training import _resolve_sp_num_segments
+
+    assert _resolve_sp_num_segments(None, world_size=4) is None
+    assert _resolve_sp_num_segments(8, world_size=1) == 8
+    assert _resolve_sp_num_segments(8, world_size=2) == 4
+    assert _resolve_sp_num_segments(8, world_size=8) == 1
+
+    for bad in (1, 3, 6):
+        with pytest.raises(ValueError, match="divisible by sequence-parallel"):
+            _resolve_sp_num_segments(bad, world_size=4)
+    for non_pos in (0, -2, True):
+        with pytest.raises(ValueError, match="positive"):
+            _resolve_sp_num_segments(non_pos, world_size=2)
+
+
+@pytest.mark.unit
+def test_sequence_parallel_num_segments_matches_single_gpu(monkeypatch):
+    """Explicit num_segments under SP is global: 2-GPU SP matches 1-GPU loss & grads."""
+    import torch.distributed as dist
+    from alphagenome_pytorch.extensions.finetuning.training import train_epoch_multihead
+    from alphagenome_pytorch.heads import GenomeTracksHead
+
+    torch.manual_seed(0)
+    seq_len = 4096  # divisible by world_size * 128 * 16 = 4096 (no SP padding)
+    x = torch.rand(1, seq_len, 2)
+    counts_1 = torch.rand(1, seq_len, 2) + 0.1
+    counts_128 = counts_1.view(1, seq_len // 128, 128, 2).sum(dim=2)
+    batch = [(x, {"atac": {1: counts_1, 128: counts_128}})]
+
+    class Trunk(torch.nn.Module):
+        def forward(self, seq, organism_idx, **kwargs):
+            ncl = seq.transpose(1, 2)
+            return {"embeddings_1bp": ncl, "embeddings_128bp": ncl[:, :, ::128]}
+
+    class FakeSP:
+        def __init__(self, rank: int, world_size: int):
+            self.rank = rank
+            self.world_size = world_size
+
+        def forward(self, model, sequence, organism_index, resolutions, original_length=None):
+            ncl = sequence.transpose(1, 2)
+            local_1 = ncl.shape[-1] // self.world_size
+            local_128 = (ncl.shape[-1] // 128) // self.world_size
+            s1 = self.rank * local_1
+            s128 = self.rank * local_128
+            emb_1 = ncl[:, :, s1:s1 + local_1]
+            emb_128 = ncl[:, :, ::128][:, :, s128:s128 + local_128]
+            return emb_1, emb_128, None, (1 in resolutions)
+
+    def run_once(*, sp=None, rank=0, world_size=1, num_segments=8):
+        torch.manual_seed(7)
+        model = Trunk()
+        head = GenomeTracksHead(2, 2, num_organisms=1, track_means=torch.tensor([[0.25, 0.75]]))
+        grads = {}
+        for name, param in head.named_parameters():
+            def _save(g, key=name):
+                grads[key] = g.detach().clone()
+            param.register_hook(_save)
+        opt = torch.optim.SGD(head.parameters(), lr=0.0)
+        sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0)
+        loss, _ = train_epoch_multihead(
+            model=model,
+            heads={"atac": head},
+            train_loader=batch,
+            optimizer=opt,
+            scheduler=sched,
+            device=torch.device("cpu"),
+            modality_weights={"atac": 1.0},
+            resolution_weights={"atac": {1: 1.0, 128: 1.0}},
+            positional_weight=5.0,
+            count_weight=1.0,
+            epoch=1,
+            log_every=10,
+            use_amp=False,
+            frozen_backbone=True,
+            num_segments=num_segments,
+            rank=rank,
+            world_size=world_size,
+            max_grad_norm=0.0,
+            sequence_parallel=sp,
+        )
+        return loss, grads
+
+    ref_loss, ref_grads = run_once(sp=None, rank=0, world_size=1, num_segments=8)
+
+    monkeypatch.setattr(dist, "all_reduce", lambda tensor, op=None, group=None: None)
+    # With no-op all_reduce, reduce_tensor divides each rank's loss by world_size,
+    # so summing across ranks recovers the exact distributed average loss.
+    sp_loss_0, sp_grads_0 = run_once(sp=FakeSP(0, 2), rank=0, world_size=2, num_segments=8)
+    sp_loss_1, sp_grads_1 = run_once(sp=FakeSP(1, 2), rank=1, world_size=2, num_segments=8)
+
+    assert (sp_loss_0 + sp_loss_1) == pytest.approx(ref_loss, rel=1e-5)
+    for name, ref_g in ref_grads.items():
+        torch.testing.assert_close(sp_grads_0[name] + sp_grads_1[name], ref_g, rtol=1e-5, atol=1e-6)
+
+    # Non-divisible global num_segments under SP fails fast.
+    with pytest.raises(ValueError, match="divisible by sequence-parallel"):
+        run_once(sp=FakeSP(0, 2), rank=0, world_size=2, num_segments=3)

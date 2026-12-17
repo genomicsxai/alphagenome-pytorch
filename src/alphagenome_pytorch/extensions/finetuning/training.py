@@ -2125,6 +2125,24 @@ def validate_ddp(
     return avg_loss, metrics
 
 
+def _resolve_sp_num_segments(
+    num_segments: int | None,
+    world_size: int,
+) -> int | None:
+    """Convert a global ``num_segments`` count into per-rank segments under SP."""
+    if num_segments is None or world_size <= 1:
+        return num_segments
+    if isinstance(num_segments, bool) or num_segments <= 0:
+        raise ValueError("num_segments must be positive")
+    if num_segments % world_size != 0:
+        raise ValueError(
+            f"num_segments={num_segments} must be divisible by sequence-parallel "
+            f"world_size={world_size} (segments are computed per rank shard and "
+            f"cannot span across GPUs)."
+        )
+    return num_segments // world_size
+
+
 def train_epoch_multihead(
     model: nn.Module,
     heads: dict[str, nn.Module],
@@ -2190,7 +2208,10 @@ def train_epoch_multihead(
         use_amp: Whether to use automatic mixed precision.
         accumulation_steps: Number of batches to accumulate gradients over.
         frozen_backbone: If True, use torch.no_grad() for backbone.
-        num_segments: Number of segments for multinomial loss.
+        num_segments: Global number of segments for multinomial loss across the
+            full sequence (default: None = 2**17 bp windows). Under
+            ``sequence_parallel``, must be divisible by ``world_size`` and is
+            divided evenly across rank shards.
         min_segment_size: Minimum positions per segment.
         splice_num_segments: Number of sequence partitions for the splice_site
             classification and splice_usage losses (1 = single global mean).
@@ -2243,6 +2264,11 @@ def train_epoch_multihead(
 
     gene_loss_weights = gene_loss_weights or {}
     organism_idx_value = int(organism_idx)
+    profile_num_segments = (
+        _resolve_sp_num_segments(num_segments, world_size)
+        if sequence_parallel is not None
+        else num_segments
+    )
 
     for batch_idx, batch_data in enumerate(pbar):
         if batch_idx < skip_batches:
@@ -2468,7 +2494,7 @@ def train_epoch_multihead(
                         y_pred=pred,
                         y_true=targets,
                         mask=mask,
-                        resolution=res, num_segments=num_segments, min_segment_size=min_segment_size,
+                        resolution=res, num_segments=profile_num_segments, min_segment_size=min_segment_size,
                         positional_weight=positional_weight,
                         count_weight=count_weight,
                         channels_last=True,

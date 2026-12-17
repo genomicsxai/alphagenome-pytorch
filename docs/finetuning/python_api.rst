@@ -412,6 +412,8 @@ This gives eight segments for the default 1,048,576 bp input, and one for
 131,072 bp or shorter. Use ``--num-segments 8`` to split a 131,072 bp example
 into eight 16,384 bp windows. ``--min-segment-size`` is in output bins.
 Use counts that divide the output length at every requested resolution.
+Under ``--sequence-parallel``, explicit ``--num-segments`` counts apply
+globally across the full sequence and must be divisible by the number of GPUs.
 
 The CLI sums losses at both 1 and 128 bp for ATAC, DNase, CAGE, PRO-cap
 and RNA-seq. ChIP and encoder-only heads default to 128 bp. Pass
