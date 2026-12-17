@@ -421,8 +421,10 @@ CLI or per-modality settings still win. Supply custom segment settings again
 when resuming. These defaults apply to fine-tuning only.
 
 For ``AlphaGenomeLoss``, pass scaled predictions and experimental targets.
-A single 1 bp target tensor can supply both outputs (counts are summed in
-float32 before scaling). Pass ``multinomial_resolution=128`` (clamped to one
-segment when a coarse head has fewer than 128 bins) or a per-resolution dict
-like ``{1: 128, 128: 16}`` to override the default 131,072 bp window.
-The Python ``compute_finetuning_loss`` helper takes both tensors in model space.
+Per-head losses are summed with their head weights (matching upstream JAX
+and ``agt finetune``). A single 1 bp target tensor can supply both outputs
+(counts are summed in float32 before scaling). Pass
+``multinomial_resolution=128`` (clamped to one segment when a coarse head
+has fewer than 128 bins) or a per-resolution dict like ``{1: 128, 128: 16}``
+to override the default 131,072 bp window. The Python
+``compute_finetuning_loss`` helper takes both tensors in model space.

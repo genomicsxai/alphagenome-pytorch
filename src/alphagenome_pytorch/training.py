@@ -98,11 +98,11 @@ class AlphaGenomeLoss(nn.Module):
     2. Call model with `return_scaled_predictions=True` during training
     3. Pass `organism_index` to the forward method
 
-    Aggregation: the total loss is `sum(head_weight * head_loss) / num_heads`,
-    where the divisor is the *count* of heads that produced a loss this step
-    (not the sum of weights). A weight of 0.2 therefore down-weights that
-    head's contribution by exactly 0.2× relative to a weight-1.0 head with
-    the same residual, matching upstream JAX `HeadConfig.loss_weight` semantics.
+    Aggregation: the total loss is the weighted sum `sum(head_weight * head_loss)`
+    across all heads that produced a loss this step (no division by head count),
+    matching upstream JAX `alphagenome_research` (`HeadConfig.loss_weight`) and
+    `train_epoch_multihead`. A weight of 0.2 therefore down-weights that head's
+    contribution by 0.2× relative to a weight-1.0 head with the same residual.
 
     Args:
         model: AlphaGenome model instance. Required to access head modules for target scaling.
@@ -209,7 +209,6 @@ class AlphaGenomeLoss(nn.Module):
         masks = masks or {}
         head_losses = {}
         total_loss = torch.tensor(0.0, device=self._get_device(outputs))
-        num_heads = 0
 
         for head in self.heads:
             if head not in outputs:
@@ -230,11 +229,6 @@ class AlphaGenomeLoss(nn.Module):
 
             head_losses[f'{head}_loss'] = head_loss
             total_loss = total_loss + self.head_weights.get(head, 1.0) * head_loss
-            num_heads += 1
-
-        # Average across heads
-        if num_heads > 0:
-            total_loss = total_loss / num_heads
 
         head_losses['loss'] = total_loss
         return head_losses

@@ -402,6 +402,12 @@ class TestSpliceLoss:
                     'splice_junctions_loss', 'loss'):
             assert key in result
             assert torch.isfinite(result[key])
+        expected = (
+            result['splice_sites_loss']
+            + result['splice_site_usage_loss']
+            + 0.2 * result['splice_junctions_loss']
+        )
+        torch.testing.assert_close(result['loss'], expected)
 
 
 @pytest.mark.unit
