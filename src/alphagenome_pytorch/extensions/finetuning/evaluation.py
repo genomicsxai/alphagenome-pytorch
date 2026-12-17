@@ -24,10 +24,6 @@ from alphagenome_pytorch.extensions.finetuning.checkpointing import (
     load_finetuned_model as _canonical_load_finetuned_model,
     select_organism_index,
 )
-from alphagenome_pytorch.extensions.finetuning.training import (
-    NUM_SEGMENTS,
-    _compute_multinomial_resolution,
-)
 from alphagenome_pytorch.extensions.finetuning.transfer import (
     transfer_config_from_dict,
 )
@@ -194,6 +190,9 @@ def evaluate_split(
     *,
     organism_index: int,
     positional_weight: float = 5.0,
+    count_weight: float = 1.0,
+    num_segments: int | None = None,
+    min_segment_size: int | None = None,
     progress_desc: str = "Evaluating (finetuned)",
 ) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray], float]:
     """Run finetuned model inference at ``organism_index``.
@@ -244,8 +243,6 @@ def evaluate_split(
 
         loss = torch.tensor(0.0, device=device)
         for res in resolutions:
-            if res not in scaled_preds or res not in targets_dict:
-                continue
             pred = scaled_preds[res]
             targets = targets_dict[res].to(device)
             targets_scaled = head.scale(targets, organism_idx, resolution=res)
@@ -253,12 +250,10 @@ def evaluate_split(
                 pred.shape[0], 1, pred.shape[-1],
                 dtype=torch.bool, device=device,
             )
-            seq_len = pred.shape[-2]
-            mn_res = _compute_multinomial_resolution(seq_len, NUM_SEGMENTS, res=res)
             ld = multinomial_loss(
                 y_pred=pred, y_true=targets_scaled, mask=mask,
-                multinomial_resolution=mn_res,
-                positional_weight=positional_weight,
+                resolution=res, num_segments=num_segments, min_segment_size=min_segment_size,
+                positional_weight=positional_weight, count_weight=count_weight,
             )
             loss = loss + ld["loss"]
 
@@ -266,10 +261,8 @@ def evaluate_split(
         n_batches += 1
 
         for res in resolutions:
-            if res in exp_preds:
-                preds_by_res[res].append(exp_preds[res].float().cpu().numpy())
-            if res in targets_dict:
-                targets_by_res[res].append(targets_dict[res].numpy())
+            preds_by_res[res].append(exp_preds[res].float().cpu().numpy())
+            targets_by_res[res].append(targets_dict[res].numpy())
 
     all_preds = {r: np.concatenate(v, axis=0) for r, v in preds_by_res.items() if v}
     all_targets = {

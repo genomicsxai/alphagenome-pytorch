@@ -29,7 +29,7 @@ SPLICE_MODALITIES = {'splice_site', 'splice_usage', 'splice_junctions'}
 DEFAULTS = {
     # Data
     "sequence_length": 1048576,
-    "resolutions": "1",
+    "resolutions": None,
     # Model
     "lora_rank": 8,
     "lora_alpha": 16,
@@ -149,6 +149,25 @@ def _parse_cli_strand_pairs(
     return result
 
 
+def add_profile_loss_arguments(group) -> None:
+    """Shared profile loss options for training and checkpoint evaluation."""
+    group.add_argument("--positional-weight", type=float, default=DEFAULTS["positional_weight"])
+    group.add_argument("--count-weight", type=float, default=DEFAULTS["count_weight"])
+    group.add_argument("--num-segments", type=int, default=DEFAULTS["num_segments"],
+                       help="Fixed number of segments for the genome-track multinomial loss. "
+                            "Default: unset = alphagenome_research's fixed 2**17 bp segments "
+                            "(8 at 1 Mb, 1 at 131 kb).")
+    group.add_argument("--min-segment-size", type=int, default=DEFAULTS["min_segment_size"])
+
+
+def update_global_resolutions(args: argparse.Namespace) -> None:
+    """Summarize the effective head resolutions after defaults or resume."""
+    args.global_resolutions = tuple(sorted({
+        res for values in args.modality_resolutions.values() for res in values
+    }))
+    args.resolutions = ",".join(map(str, args.global_resolutions))
+
+
 def add_finetune_arguments(parser: argparse.ArgumentParser) -> None:
     """Add every finetuning flag to *parser*.
 
@@ -261,7 +280,7 @@ def add_finetune_arguments(parser: argparse.ArgumentParser) -> None:
         "--resolutions",
         type=str,
         default=DEFAULTS["resolutions"],
-        help="Comma-separated output resolutions (e.g., '1' or '1,128')",
+        help="Output bins in bp (default: assay-specific, e.g. 1,128 for ATAC or 128 for ChIP)",
     )
     data.add_argument(
         "--cache-genome",
@@ -515,14 +534,9 @@ def add_finetune_arguments(parser: argparse.ArgumentParser) -> None:
     train.add_argument("--augment-shift-bp", type=int, default=DEFAULTS["augment_shift_bp"],
                        help="TRAIN-only max random genomic shift in bp (+/-), applied identically to "
                             "all track types. 0 disables. Val/test are never shifted.")
-    train.add_argument("--positional-weight", type=float, default=DEFAULTS["positional_weight"])
-    train.add_argument("--count-weight", type=float, default=DEFAULTS["count_weight"])
+    add_profile_loss_arguments(train)
     train.add_argument("--max-grad-norm", type=float, default=DEFAULTS["max_grad_norm"],
                        help="Clip gradients to this global norm; 0 or negative disables clipping.")
-    train.add_argument("--num-segments", type=int, default=DEFAULTS["num_segments"],
-                       help="Fixed number of segments for the genome-track multinomial loss. "
-                            "Default: unset = alphagenome_research's fixed 2**17 bp segments "
-                            "(8 at 1 Mb, 1 at 131 kb).")
     train.add_argument(
         "--splice-num-segments",
         type=int,
@@ -533,7 +547,6 @@ def add_finetune_arguments(parser: argparse.ArgumentParser) -> None:
             "global mean, as in alphagenome_research). Independent of --num-segments."
         ),
     )
-    train.add_argument("--min-segment-size", type=int, default=DEFAULTS["min_segment_size"])
     train.add_argument(
         "--junction-position-source",
         type=str,
@@ -724,16 +737,22 @@ def postprocess_args(
         return data
 
     def _parse_resolutions_value(value: Any, context: str) -> tuple[int, ...]:
+        if isinstance(value, bool):
+            parser.error(f"Invalid resolutions for {context}: {value!r}")
         if isinstance(value, int):
             parsed = (int(value),)
         elif isinstance(value, str):
             parsed = tuple(int(r.strip()) for r in value.split(",") if r.strip())
         elif isinstance(value, (list, tuple)):
+            if any(isinstance(r, bool) for r in value):
+                parser.error(f"Invalid resolutions for {context}: {value!r}")
             parsed = tuple(int(r) for r in value)
         else:
             parser.error(f"Invalid resolutions for {context}: {value!r}")
         if not parsed:
             parser.error(f"Empty resolutions for {context}")
+        if set(parsed) - {1, 128} or len(set(parsed)) != len(parsed):
+            parser.error(f"Expected distinct resolutions from 1 and 128 for {context}")
         return parsed
 
     def _apply_config_scalar(attr: str, config: dict[str, Any], key: str | None = None) -> None:
@@ -868,8 +887,14 @@ def postprocess_args(
             args.cache_genome = False
             args.cache_signals = False
 
-    args.global_resolutions = _parse_resolutions_value(args.resolutions, "global resolutions")
-    args.resolutions = ",".join(str(r) for r in args.global_resolutions)
+    requested_resolutions = (
+        _parse_resolutions_value(args.resolutions, "global resolutions")
+        if args.resolutions is not None else None
+    )
+    if args.num_segments is not None and args.num_segments <= 0:
+        parser.error("--num-segments must be positive")
+    if args.min_segment_size is not None and args.min_segment_size <= 0:
+        parser.error("--min-segment-size must be positive")
 
     raw_modalities = config_data.get("modalities", {}) or {}
     if not isinstance(raw_modalities, dict):
@@ -982,6 +1007,7 @@ def postprocess_args(
 
     args.modality_to_bigwigs = {}
     args.modality_resolutions = {}
+    args.defaulted_resolutions = []
     args.modality_weight_dict = {}
     args.modality_strands: dict[str, str] = {}
     args.modality_strand_pairs = {}
@@ -1035,7 +1061,18 @@ def postprocess_args(
             if "bigwig" not in spec or not spec["bigwig"]:
                 parser.error(f"No bigwig files specified for modality '{modality}'")
             args.modality_to_bigwigs[modality] = list(spec["bigwig"])
-        args.modality_resolutions[modality] = spec.get("resolutions", args.global_resolutions)
+        if modality in SPLICE_MODALITIES:
+            selected = spec.get("resolutions", (1,))
+            if args.mode == "encoder-only":
+                selected = (128,)
+        else:
+            defaults = MODALITY_CONFIGS[modality].resolutions
+            selected = spec.get("resolutions", requested_resolutions or defaults)
+            if args.mode == "encoder-only":
+                selected = (128,)
+            elif requested_resolutions is None and "resolutions" not in spec:
+                args.defaulted_resolutions.append(modality)
+        args.modality_resolutions[modality] = selected
         args.modality_weight_dict[modality] = float(spec.get("task_weight", 1.0))
         if modality in SPLICE_MODALITIES:
             # Strand/strand-pairs config only applies to bigwig-backed tracks.
@@ -1048,6 +1085,8 @@ def postprocess_args(
         args.modality_strand_pairs[modality] = _normalize_strand_pairs(
             raw_pairs, len(args.modality_to_bigwigs[modality]), modality, parser
         )
+
+    update_global_resolutions(args)
 
     # `--track-strands` CLI flag overrides any YAML strand for rna_seq.
     if args.track_strands:

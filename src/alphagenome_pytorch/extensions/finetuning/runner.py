@@ -129,6 +129,7 @@ from alphagenome_pytorch.extensions.finetuning import (
 )
 from alphagenome_pytorch.extensions.finetuning.adapters import get_adapter_params
 from alphagenome_pytorch.extensions.finetuning.datasets import resolve_rc_strand_pairs
+from alphagenome_pytorch.extensions.finetuning.training import _resolve_sp_num_segments
 from alphagenome_pytorch.extensions.finetuning.checkpointing import (
     compute_base_model_weights_hash_from_file,
     save_checkpoint, load_checkpoint, save_delta_checkpoint,
@@ -145,7 +146,11 @@ from alphagenome_pytorch.extensions.finetuning.transfer import (
     load_pretrained_head_weights,
 )
 
-from alphagenome_pytorch.extensions.finetuning.args import parse_args, SPLICE_MODALITIES
+from alphagenome_pytorch.extensions.finetuning.args import (
+    SPLICE_MODALITIES,
+    parse_args,
+    update_global_resolutions,
+)
 
 # =============================================================================
 # Utilities
@@ -963,6 +968,51 @@ def create_model(
 # =============================================================================
 
 
+def _restore_default_resolutions(args, path: Path) -> None:
+    """Use the saved head layout on resume unless explicitly overridden."""
+    if not getattr(args, "defaulted_resolutions", None):
+        return
+    # Read shapes and metadata only, without allocating tensor storage.
+    # Match load_checkpoint/load_delta_checkpoint (weights_only=False) so valid
+    # checkpoints carrying non-allowlisted scalars/metadata can still resume.
+    checkpoint = torch.load(path, map_location="meta", weights_only=False)
+    if not isinstance(checkpoint, dict):
+        return
+    meta = checkpoint.get("metadata")
+    meta_dict = meta if isinstance(meta, dict) else {}
+    saved = checkpoint.get("resolutions") or meta_dict.get("resolutions")
+    if not saved:
+        tc = checkpoint.get("transfer_config")
+        new_heads = tc.get("new_heads") if isinstance(tc, dict) else None
+        if isinstance(new_heads, dict):
+            saved = {
+                name: head_cfg["resolutions"]
+                for name, head_cfg in new_heads.items()
+                if isinstance(head_cfg, dict) and head_cfg.get("resolutions")
+            }
+    if not saved:
+        return
+    saved_modalities: set[str] | None = None
+    if not isinstance(saved, dict):
+        raw_mod = checkpoint.get("modality") or meta_dict.get("modality")
+        if isinstance(raw_mod, str):
+            saved_modalities = {raw_mod}
+        elif isinstance(raw_mod, (list, tuple, set)):
+            saved_modalities = {str(m) for m in raw_mod}
+    for modality in args.defaulted_resolutions:
+        if isinstance(saved, dict):
+            values = saved.get(modality)
+        elif saved_modalities is not None:
+            values = saved if modality in saved_modalities else None
+        elif len(args.modality_resolutions) == 1:
+            values = saved
+        else:
+            values = None
+        if values:
+            args.modality_resolutions[modality] = tuple(int(r) for r in values)
+    update_global_resolutions(args)
+
+
 def main(args: argparse.Namespace | None = None) -> None:
     """Main training function."""
     if args is None:
@@ -1005,6 +1055,8 @@ def main(args: argparse.Namespace | None = None) -> None:
                 print("Auto-resume: no checkpoint found, starting fresh")
     elif args.resume and args.resume.lower() != "none":
         resume_path = Path(args.resume)
+    if resume_path and resume_path.exists():
+        _restore_default_resolutions(args, resume_path)
 
     # Create datasets
     train_dataset, val_dataset, modality_track_names, modality_resolutions = create_datasets(args, rank)
@@ -1214,6 +1266,7 @@ def main(args: argparse.Namespace | None = None) -> None:
                 rank,
             )
         else:
+            _resolve_sp_num_segments(args.num_segments, world_size)
             sequence_parallel = SequenceParallelism(
                 overlap_highres=args.overlap_highres,
                 overlap_lowres=args.overlap_highres // 128,

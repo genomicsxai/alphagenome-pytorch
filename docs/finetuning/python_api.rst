@@ -406,5 +406,27 @@ The finetuning uses a multinomial loss with two components:
 
 Controlled by ``--positional-weight`` and ``--count-weight`` arguments (default: 5.0 and 1.0).
 
-The loss is computed over segments for memory efficiency. Configure with
-``--num-segments`` and ``--min-segment-size``.
+Each segment has its own count total and positional distribution. The default
+window spans 131,072 bp (131,072 bins at 1 bp or 1,024 bins at 128 bp).
+This gives eight segments for the default 1,048,576 bp input, and one for
+131,072 bp or shorter. Use ``--num-segments 8`` to split a 131,072 bp example
+into eight 16,384 bp windows. ``--min-segment-size`` is in output bins.
+Use counts that divide the output length at every requested resolution.
+Under ``--sequence-parallel``, explicit ``--num-segments`` counts apply
+globally across the full sequence and must be divisible by the number of GPUs.
+
+The CLI sums losses at both 1 and 128 bp for ATAC, DNase, CAGE, PRO-cap
+and RNA-seq. ChIP and encoder-only heads default to 128 bp. Pass
+``--resolutions 1`` to reproduce the previous single-resolution CLI default.
+On resume, saved resolutions take precedence over assay defaults. Explicit
+CLI or per-modality settings still win. Supply custom segment settings again
+when resuming. These defaults apply to fine-tuning only.
+
+For ``AlphaGenomeLoss``, pass scaled predictions and experimental targets.
+Per-head losses are summed with their head weights (matching upstream JAX
+and ``agt finetune``). A single 1 bp target tensor can supply both outputs
+(counts are summed in float32 before scaling). Pass
+``multinomial_resolution=128`` (clamped to one segment when a coarse head
+has fewer than 128 bins) or a per-resolution dict like ``{1: 128, 128: 16}``
+to override the default 131,072 bp window. The Python
+``compute_finetuning_loss`` helper takes both tensors in model space.

@@ -91,13 +91,11 @@ def targets_scaling(
     Returns:
         Targets in model space (same format as input)
     """
-    # Step 1: Normalize by track means and resolution
-    if channels_last:
-        # NLC: track_means (B, C) → (B, 1, C)
-        x = x / (track_means[:, None, :] * resolution + 1e-8)
-    else:
-        # NCL: track_means (B, C) → (B, C, 1)
-        x = x / (track_means[:, :, None] * resolution + 1e-8)
+    # Padded tracks can have zero means. Guard those without perturbing
+    # positive denominators, including small nonzero means.
+    denominator = track_means * resolution
+    denominator = torch.where(denominator == 0, 1.0, denominator)
+    x = x / denominator.unsqueeze(1 if channels_last else 2)
 
     # Step 2: Apply power law compression (RNA-seq only)
     if apply_squashing:

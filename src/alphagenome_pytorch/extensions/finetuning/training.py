@@ -10,7 +10,6 @@ import math
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -30,7 +29,12 @@ from alphagenome_pytorch.extensions.finetuning.distributed import (
     average_gradients_across_ranks,
     unique_trainable_parameters,
 )
+from alphagenome_pytorch.extensions.finetuning.modalities import (
+    MODALITY_CONFIGS as _TRACK_CONFIGS,
+    ModalityConfig,
+)
 from alphagenome_pytorch.losses import (
+    _compute_multinomial_resolution as _compute_multinomial_resolution,  # compatibility export
     multinomial_loss,
     cross_entropy_loss,
     cross_entropy_loss_from_logits,
@@ -46,7 +50,7 @@ from alphagenome_pytorch.heads import (
 # Multinomial loss segmentation. ``None`` follows alphagenome_research:
 # fixed 2**17 bp segments (8 segments at 1 Mb, 1 at 131 kb).
 NUM_SEGMENTS = None
-MULTINOMIAL_SEGMENT_BP = 2**17
+
 
 # Tuple of all splice head types for isinstance checks
 SPLICE_HEAD_TYPES = (SpliceSitesClassificationHead, SpliceSitesUsageHead, SpliceSitesJunctionHead)
@@ -873,76 +877,9 @@ def _extract_splice_pearson_pairs(
     return None, None
 
 
-@dataclass
-class ModalityConfig:
-    """Configuration for a fine-tuning modality.
-
-    Attributes:
-        name: Modality name ('rnaseq' or 'atac').
-        resolutions: Tuple of output resolutions (e.g., (1, 128) or (128,)).
-        default_resolution_weights: Default weights for each resolution.
-        embedding_dim: Embedding dimension for ATAC (None for RNA-seq).
-        positions_arg: CLI argument name for positions ('positions' or 'peaks').
-    """
-
-    name: str
-    resolutions: tuple[int, ...]
-    default_resolution_weights: dict[int, float]
-    embedding_dim: int | None
-    positions_arg: str
-
-
-# Registry of modality configurations
-MODALITY_CONFIGS: dict[str, ModalityConfig] = {
-    "rna_seq": ModalityConfig(
-        name="rna_seq",
-        resolutions=(1, 128),
-        default_resolution_weights={1: 1.0, 128: 1.0},
-        embedding_dim=3072,
-        positions_arg="positions",
-    ),
-    "atac": ModalityConfig(
-        name="atac",
-        resolutions=(1, 128),
-        default_resolution_weights={1: 1.0, 128: 1.0},
-        embedding_dim=3072,
-        positions_arg="positions",
-    ),
-    "dnase": ModalityConfig(
-        name="dnase",
-        resolutions=(1, 128),
-        default_resolution_weights={1: 1.0, 128: 1.0},
-        embedding_dim=3072,
-        positions_arg="positions",
-    ),
-    "procap": ModalityConfig(
-        name="procap",
-        resolutions=(1, 128),
-        default_resolution_weights={1: 1.0, 128: 1.0},
-        embedding_dim=3072,
-        positions_arg="positions",
-    ),
-    "cage": ModalityConfig(
-        name="cage",
-        resolutions=(1, 128),
-        default_resolution_weights={1: 1.0, 128: 1.0},
-        embedding_dim=3072,
-        positions_arg="positions",
-    ),
-    "chip_tf": ModalityConfig(
-        name="chip_tf",
-        resolutions=(128,),
-        default_resolution_weights={128: 1.0},
-        embedding_dim=3072,
-        positions_arg="positions",
-    ),
-    "chip_histone": ModalityConfig(
-        name="chip_histone",
-        resolutions=(128,),
-        default_resolution_weights={128: 1.0},
-        embedding_dim=3072,
-        positions_arg="positions",
-    ),
+# Keep the legacy splice aliases out of the BigWig CLI choices.
+MODALITY_CONFIGS = {
+    **_TRACK_CONFIGS,
     "splice": ModalityConfig(
         name="splice",
         resolutions=(1,),
@@ -1086,15 +1023,18 @@ def compute_finetuning_loss(
     device: torch.device,
     channels_last: bool = True,
     *,
+    count_weight: float = 1.0,
     gene_mask: Tensor | None = None,
     gene_loss_weight: float = 0.0,
     gene_cross_track_weight: float = 5.0,
     strand_channel_mask: Tensor | None = None,
+    num_segments: int | None = None,
+    min_segment_size: int | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Compute combined loss across resolutions.
 
-    Uses dynamic multinomial_resolution = seq_len // 8 for consistent loss
-    granularity across different sequence lengths.
+    Predictions and targets must both be in model space. By default each
+    segment spans 131072 bp, capped at the input length.
 
     Optionally adds the cross-track gene LFC term (Decima-style; see
     `losses.gene_lfc_loss`) at 1bp resolution when:
@@ -1129,30 +1069,18 @@ def compute_finetuning_loss(
     loss_dict: dict[str, Tensor] = {}
 
     for res, weight in resolution_weights.items():
-        if res not in predictions:
-            continue
-
         pred = predictions[res]
         target = targets[res]
 
         # Detect dimensions based on format
         if channels_last:
             # (B, S, C)
-            current_seq_len = pred.shape[-2]
             num_channels = pred.shape[-1]
             mask_shape = (pred.shape[0], 1, num_channels)
         else:
             # (B, C, S)
-            current_seq_len = pred.shape[-1]
             num_channels = pred.shape[-2]
             mask_shape = (pred.shape[0], num_channels, 1)
-
-        # Use multinomial_resolution matching JAX for 1Mb sequences (2^17 // res),
-        # but allow for fewer segments if the sequence is shorter.
-        # This ensures segments are at least 131k bp (at 1bp) and that
-        # multinomial_resolution always divides current_seq_len.
-        num_segments = max(1, min(8, current_seq_len // (131072 // res)))
-        multinomial_resolution = current_seq_len // num_segments
 
         # Create mask (all True)
         mask = torch.ones(*mask_shape, dtype=torch.bool, device=device)
@@ -1161,8 +1089,9 @@ def compute_finetuning_loss(
             y_pred=pred,
             y_true=target,
             mask=mask,
-            multinomial_resolution=multinomial_resolution,
+            resolution=res, num_segments=num_segments, min_segment_size=min_segment_size,
             positional_weight=positional_weight,
+            count_weight=count_weight,
             channels_last=channels_last,
         )
 
@@ -1214,6 +1143,31 @@ def compute_finetuning_loss(
     return total_loss, loss_dict
 
 
+def _scale_targets(head, organism_idx, targets):
+    """Scale experimental targets into model space for the single-head helpers."""
+    module = getattr(head, "module", head)
+    return {
+        res: module.scale(value, organism_idx, resolution=res)
+        for res, value in targets.items()
+    }
+
+
+def _resolve_epoch_resolutions(
+    resolutions: tuple[int, ...] | None,
+    resolution_weights: dict[int, float],
+) -> tuple[tuple[int, ...], dict[int, float]]:
+    """Validate and align ``resolutions`` with ``resolution_weights``."""
+    if resolutions is None:
+        resolved = tuple(resolution_weights.keys())
+    else:
+        resolved = tuple(resolutions)
+    if invalid := (set(resolved) - {1, 128}):
+        raise ValueError(f"Invalid resolutions {invalid}, must be 1 or 128")
+    if missing := [r for r in resolved if r not in resolution_weights]:
+        raise ValueError(f"Missing resolution_weights for requested resolutions: {missing}")
+    return resolved, {r: resolution_weights[r] for r in resolved}
+
+
 def train_epoch(
     model: nn.Module,
     head: nn.Module,
@@ -1229,10 +1183,13 @@ def train_epoch(
     accumulation_steps: int = 1,
     resolutions: tuple[int, ...] | None = None,
     *,
+    count_weight: float = 1.0,
     gene_loss_weight: float = 0.0,
     gene_cross_track_weight: float = 5.0,
     strand_channel_mask: Tensor | None = None,
     organism: int = 0,
+    num_segments: int | None = None,
+    min_segment_size: int | None = None,
 ) -> float:
     """Train for one epoch.
 
@@ -1273,10 +1230,7 @@ def train_epoch(
     n_batches = 0
 
     # Determine which resolutions to use
-    if resolutions is None:
-        resolutions = tuple(resolution_weights.keys())
-    if invalid := (set(resolutions) - {1, 128}):
-        raise ValueError(f"Invalid resolutions {invalid}, must be 1 or 128")
+    resolutions, active_weights = _resolve_epoch_resolutions(resolutions, resolution_weights)
 
     if gene_loss_weight > 0 and strand_channel_mask is None:
         raise ValueError(
@@ -1312,22 +1266,25 @@ def train_epoch(
             # Only get embeddings for requested resolutions (1bp is 128x larger than 128bp)
             embeddings_dict = _extract_embeddings(outputs, resolutions)
 
-            # Forward through head
-            predictions = head(embeddings_dict, organism_idx)
+            # Forward through head (model space)
+            predictions = head(embeddings_dict, organism_idx, return_scaled=True)
 
-            # Compute loss
-            loss, _ = compute_finetuning_loss(
-                predictions=predictions,
-                targets=targets_dict,
-                resolution_weights=resolution_weights,
-                positional_weight=positional_weight,
-                device=device,
-                channels_last=True,
-                gene_mask=gene_mask,
-                gene_loss_weight=gene_loss_weight,
-                gene_cross_track_weight=gene_cross_track_weight,
-                strand_channel_mask=strand_channel_mask,
-            )
+        # Scale targets and compute loss outside autocast (matches multihead/DDP loops)
+        targets_scaled = _scale_targets(head, organism_idx, targets_dict)
+        loss, _ = compute_finetuning_loss(
+            num_segments=num_segments, min_segment_size=min_segment_size,
+            predictions=predictions,
+            targets=targets_scaled,
+            resolution_weights=active_weights,
+            positional_weight=positional_weight,
+            count_weight=count_weight,
+            device=device,
+            channels_last=True,
+            gene_mask=gene_mask,
+            gene_loss_weight=gene_loss_weight,
+            gene_cross_track_weight=gene_cross_track_weight,
+            strand_channel_mask=strand_channel_mask,
+        )
 
         # Scale loss for gradient accumulation
         scaled_loss = loss / accumulation_steps
@@ -1369,6 +1326,10 @@ def validate(
     use_amp: bool = True,
     resolutions: tuple[int, ...] | None = None,
     organism: int = 0,
+    *,
+    count_weight: float = 1.0,
+    num_segments: int | None = None,
+    min_segment_size: int | None = None,
 ) -> float:
     """Validate the model.
 
@@ -1393,10 +1354,7 @@ def validate(
     n_batches = 0
 
     # Determine which resolutions to use
-    if resolutions is None:
-        resolutions = tuple(resolution_weights.keys())
-    if invalid := (set(resolutions) - {1, 128}):
-        raise ValueError(f"Invalid resolutions {invalid}, must be 1 or 128")
+    resolutions, active_weights = _resolve_epoch_resolutions(resolutions, resolution_weights)
 
     # Set up autocast context (bfloat16 on CUDA, no-op on CPU)
     if use_amp and device.type == "cuda":
@@ -1416,16 +1374,19 @@ def validate(
                 # Only get embeddings for requested resolutions
                 embeddings_dict = _extract_embeddings(outputs, resolutions)
 
-                predictions = head(embeddings_dict, organism_idx)
+                predictions = head(embeddings_dict, organism_idx, return_scaled=True)
 
-                loss, _ = compute_finetuning_loss(
-                    predictions=predictions,
-                    targets=targets_dict,
-                    resolution_weights=resolution_weights,
-                    positional_weight=positional_weight,
-                    device=device,
-                    channels_last=True,
-                )
+            targets_scaled = _scale_targets(head, organism_idx, targets_dict)
+            loss, _ = compute_finetuning_loss(
+                num_segments=num_segments, min_segment_size=min_segment_size,
+                predictions=predictions,
+                targets=targets_scaled,
+                resolution_weights=active_weights,
+                positional_weight=positional_weight,
+                count_weight=count_weight,
+                device=device,
+                channels_last=True,
+            )
 
             total_loss += loss.item()
             n_batches += 1
@@ -1662,43 +1623,6 @@ def _gene_expr_metrics(
     }
 
 
-def _compute_multinomial_resolution(
-    seq_len: int,
-    num_segments: int | None = NUM_SEGMENTS,
-    min_segment_size: int | None = None,
-    res: int = 1,
-) -> int:
-    """Compute positions per segment for multinomial loss.
-
-    Args:
-        seq_len: Total sequence length (number of positions at this resolution).
-        num_segments: Fixed number of segments, or ``None`` (default) for
-            alphagenome_research's rule: segments of ``2**17 // res``
-            positions (131072 bp), so the segment count grows with length.
-        min_segment_size: Minimum positions per segment (optional).
-        res: Track resolution in bp (only used when ``num_segments`` is None).
-
-    Returns:
-        Resolution (positions per segment). Always divides ``seq_len``.
-    """
-    if num_segments is None:
-        # alphagenome_research GenomeTracksHead._compute_loss:
-        # multinomial_resolution = 2**17 // resolution.
-        resolution = min(seq_len, max(1, MULTINOMIAL_SEGMENT_BP // res))
-    else:
-        resolution = max(1, seq_len // num_segments)
-
-    if min_segment_size is not None:
-        resolution = min(seq_len, max(resolution, min_segment_size))
-
-    if seq_len % resolution:
-        # The loss reshapes into equal segments; fall back to the largest
-        # segment size <= resolution that tiles the sequence.
-        resolution = math.gcd(seq_len, resolution)
-
-    return resolution
-
-
 def train_epoch_ddp(
     model: nn.Module,
     head: nn.Module,
@@ -1860,9 +1784,6 @@ def train_epoch_ddp(
         loss_components: dict[str, float] = {}
 
         for res, weight in resolution_weights.items():
-            if res not in predictions or res not in targets_dict:
-                continue
-
             pred = predictions[res]
             targets = targets_dict[res].to(device)
 
@@ -1871,17 +1792,11 @@ def train_epoch_ddp(
             targets = head_module.scale(targets, organism_idx, resolution=res, channels_last=True)
             mask = torch.ones(pred.shape[0], 1, pred.shape[-1], dtype=torch.bool, device=device)
 
-            # Compute multinomial loss
-            current_seq_len = pred.shape[-2]
-            multinomial_res = _compute_multinomial_resolution(
-                current_seq_len, num_segments, min_segment_size, res=res,
-            )
-
             loss_dict = multinomial_loss(
                 y_pred=pred,
                 y_true=targets,
                 mask=mask,
-                multinomial_resolution=multinomial_res,
+                resolution=res, num_segments=num_segments, min_segment_size=min_segment_size,
                 positional_weight=positional_weight,
                 count_weight=count_weight,
                 channels_last=True,
@@ -2114,9 +2029,6 @@ def validate_ddp(
             loss = torch.tensor(0.0, device=device)
 
             for res, weight in resolution_weights.items():
-                if res not in predictions_scaled or res not in targets_dict:
-                    continue
-
                 pred_scaled = predictions_scaled[res]
                 targets = targets_dict[res].to(device)
 
@@ -2128,17 +2040,11 @@ def validate_ddp(
                     pred_scaled.shape[0], 1, pred_scaled.shape[-1], dtype=torch.bool, device=device
                 )
 
-                # Compute multinomial loss
-                current_seq_len = pred_scaled.shape[-2]
-                multinomial_res = _compute_multinomial_resolution(
-                    current_seq_len, num_segments, min_segment_size, res=res,
-                )
-
                 loss_dict = multinomial_loss(
                     y_pred=pred_scaled,
                     y_true=targets_scaled,
                     mask=mask,
-                    multinomial_resolution=multinomial_res,
+                    resolution=res, num_segments=num_segments, min_segment_size=min_segment_size,
                     positional_weight=positional_weight,
                     count_weight=count_weight,
                     channels_last=True,
@@ -2219,6 +2125,24 @@ def validate_ddp(
     return avg_loss, metrics
 
 
+def _resolve_sp_num_segments(
+    num_segments: int | None,
+    world_size: int,
+) -> int | None:
+    """Convert a global ``num_segments`` count into per-rank segments under SP."""
+    if num_segments is None or world_size <= 1:
+        return num_segments
+    if isinstance(num_segments, bool) or num_segments <= 0:
+        raise ValueError("num_segments must be positive")
+    if num_segments % world_size != 0:
+        raise ValueError(
+            f"num_segments={num_segments} must be divisible by sequence-parallel "
+            f"world_size={world_size} (segments are computed per rank shard and "
+            f"cannot span across GPUs)."
+        )
+    return num_segments // world_size
+
+
 def train_epoch_multihead(
     model: nn.Module,
     heads: dict[str, nn.Module],
@@ -2284,7 +2208,10 @@ def train_epoch_multihead(
         use_amp: Whether to use automatic mixed precision.
         accumulation_steps: Number of batches to accumulate gradients over.
         frozen_backbone: If True, use torch.no_grad() for backbone.
-        num_segments: Number of segments for multinomial loss.
+        num_segments: Global number of segments for multinomial loss across the
+            full sequence (default: None = 2**17 bp windows). Under
+            ``sequence_parallel``, must be divisible by ``world_size`` and is
+            divided evenly across rank shards.
         min_segment_size: Minimum positions per segment.
         splice_num_segments: Number of sequence partitions for the splice_site
             classification and splice_usage losses (1 = single global mean).
@@ -2337,6 +2264,11 @@ def train_epoch_multihead(
 
     gene_loss_weights = gene_loss_weights or {}
     organism_idx_value = int(organism_idx)
+    profile_num_segments = (
+        _resolve_sp_num_segments(num_segments, world_size)
+        if sequence_parallel is not None
+        else num_segments
+    )
 
     for batch_idx, batch_data in enumerate(pbar):
         if batch_idx < skip_batches:
@@ -2544,9 +2476,6 @@ def train_epoch_multihead(
                     loss_components[f"{modality}_{k}"] = v
             else:
                 for res, weight in res_weights.items():
-                    if res not in predictions or res not in targets_dict:
-                        continue
-
                     pred = predictions[res]
                     targets = targets_dict[res].to(device)
 
@@ -2561,16 +2490,11 @@ def train_epoch_multihead(
                     )
                     mask = torch.ones(pred.shape[0], 1, pred.shape[-1], dtype=torch.bool, device=device)
 
-                    current_seq_len = pred.shape[-2]
-                    multinomial_res = _compute_multinomial_resolution(
-                        current_seq_len, num_segments, min_segment_size, res=res,
-                    )
-
                     loss_dict = multinomial_loss(
                         y_pred=pred,
                         y_true=targets,
                         mask=mask,
-                        multinomial_resolution=multinomial_res,
+                        resolution=res, num_segments=profile_num_segments, min_segment_size=min_segment_size,
                         positional_weight=positional_weight,
                         count_weight=count_weight,
                         channels_last=True,
@@ -3077,9 +3001,6 @@ def validate_multihead(
                                                 accumulated_usage_ps_pearson[modality][s]["true"].append(t)
                 else:
                     for res, weight in res_weights.items():
-                        if res not in predictions_scaled or res not in targets_dict:
-                            continue
-
                         pred_scaled = predictions_scaled[res]
                         targets = targets_dict[res].to(device)
                         targets_scaled = head_module.scale(
@@ -3089,16 +3010,11 @@ def validate_multihead(
                             pred_scaled.shape[0], 1, pred_scaled.shape[-1], dtype=torch.bool, device=device
                         )
 
-                        current_seq_len = pred_scaled.shape[-2]
-                        multinomial_res = _compute_multinomial_resolution(
-                            current_seq_len, num_segments, min_segment_size, res=res,
-                        )
-
                         loss_dict = multinomial_loss(
                             y_pred=pred_scaled,
                             y_true=targets_scaled,
                             mask=mask,
-                            multinomial_resolution=multinomial_res,
+                            resolution=res, num_segments=num_segments, min_segment_size=min_segment_size,
                             positional_weight=positional_weight,
                             count_weight=count_weight,
                             channels_last=True,

@@ -697,3 +697,102 @@ class TestCreateDatasetsAugmentation:
         with pytest.raises(SystemExit):
             self._args(monkeypatch, mock_data_dir, "--augment-shift-bp", "100",
                        "--sequence-parallel")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("delta", [False, True])
+def test_assay_defaults_and_checkpoint_override(tmp_path, delta):
+    from alphagenome_pytorch.extensions.finetuning.runner import _restore_default_resolutions
+
+    argv = _required_cli_args()[1:] + [
+        "--modality", "atac", "--bigwig", "atac.bw",
+        "--modality", "chip_tf", "--bigwig", "tf.bw",
+    ]
+    args = parse_args(argv)
+    assert args.modality_resolutions == {"atac": (1, 128), "chip_tf": (128,)}
+    path = tmp_path / "old.delta.pth"
+    metadata = {"resolutions": {"atac": (1,), "chip_tf": (128,)}}
+    torch.save({"metadata": metadata} if delta else metadata, path)
+    _restore_default_resolutions(args, path)
+    assert args.modality_resolutions["atac"] == (1,)
+    explicit = parse_args(argv + ["--resolutions", "128"])
+    _restore_default_resolutions(explicit, path)
+    assert explicit.modality_resolutions["atac"] == (128,)
+
+
+@pytest.mark.unit
+def test_restore_default_resolutions_edge_cases(tmp_path):
+    import numpy as np
+    from alphagenome_pytorch.extensions.finetuning.runner import _restore_default_resolutions
+
+    argv = _required_cli_args()[1:] + [
+        "--modality", "atac", "--bigwig", "atac.bw",
+        "--modality", "chip_tf", "--bigwig", "tf.bw",
+    ]
+
+    # 1. Checkpoint with non-weights-only metadata (e.g. np.float64) still resumes cleanly.
+    np_path = tmp_path / "np_meta.pth"
+    torch.save({"resolutions": {"atac": (1,)}, "val_loss": np.float64(0.5)}, np_path)
+    args = parse_args(argv)
+    _restore_default_resolutions(args, np_path)
+    assert args.modality_resolutions == {"atac": (1,), "chip_tf": (128,)}
+
+    # 2. Delta checkpoint storing resolutions only in transfer_config.new_heads.
+    tc_path = tmp_path / "tc_only.delta.pth"
+    torch.save(
+        {
+            "delta_checkpoint_version": 1,
+            "metadata": {"epoch": 1},
+            "transfer_config": {"new_heads": {"atac": {"resolutions": [1]}}},
+        },
+        tc_path,
+    )
+    args = parse_args(argv)
+    _restore_default_resolutions(args, tc_path)
+    assert args.modality_resolutions == {"atac": (1,), "chip_tf": (128,)}
+
+    # 3. Legacy non-dict resolutions tuple applies only to the checkpoint's modality.
+    legacy_path = tmp_path / "legacy_single.pth"
+    torch.save({"modality": "atac", "resolutions": (1,)}, legacy_path)
+    args = parse_args(argv)
+    _restore_default_resolutions(args, legacy_path)
+    assert args.modality_resolutions == {"atac": (1,), "chip_tf": (128,)}
+
+
+@pytest.mark.unit
+def test_resolutions_rejects_yaml_bool(tmp_path):
+    pytest.importorskip("yaml")
+    cfg = tmp_path / "bad.yaml"
+    cfg.write_text("resolutions: true\n")
+    with pytest.raises(SystemExit):
+        parse_args(
+            _required_cli_args()[1:]
+            + ["--config", str(cfg), "--modality", "atac", "--bigwig", "a.bw"]
+        )
+
+
+@pytest.mark.unit
+def test_splice_resolution_preserved_under_global_override():
+    mixed = parse_args(
+        _required_cli_args()[1:]
+        + [
+            "--modality", "atac", "--bigwig", "a.bw",
+            "--modality", "splice_site", "--star-junctions", "s.tab",
+            "--resolutions", "128",
+        ]
+    )
+    assert mixed.modality_resolutions["atac"] == (128,)
+    assert mixed.modality_resolutions["splice_site"] == (1,)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("count", [0, -1, 3])
+def test_invalid_segment_count(count):
+    with pytest.raises(ValueError, match="segments"):
+        _compute_multinomial_resolution(131072, num_segments=count)
+
+
+@pytest.mark.unit
+def test_min_segment_size_non_dividing_rounds_up_to_divisor():
+    # min_segment_size=15 on 64 bins must round up to 16, not shrink via gcd to 1.
+    assert _compute_multinomial_resolution(64, num_segments=8, min_segment_size=15) == 16

@@ -16,16 +16,15 @@ from alphagenome_pytorch.heads import (
     SpliceSitesUsageHead,
     SpliceSitesJunctionHead,
 )
+from .modalities import MODALITY_CONFIGS
+
 # All supported assay types and their squashing behavior
 # Only RNA-seq uses squashing (power law expansion)
 ASSAY_TYPES = {
-    'rna_seq': {'apply_squashing': True, 'default_resolutions': (1, 128)},
-    'atac': {'apply_squashing': False, 'default_resolutions': (1, 128)},
-    'dnase': {'apply_squashing': False, 'default_resolutions': (1, 128)},
-    'procap': {'apply_squashing': False, 'default_resolutions': (1, 128)},
-    'cage': {'apply_squashing': False, 'default_resolutions': (1, 128)},
-    'chip_tf': {'apply_squashing': False, 'default_resolutions': (128,)},
-    'chip_histone': {'apply_squashing': False, 'default_resolutions': (128,)},
+    **{
+        name: {'apply_squashing': name == 'rna_seq', 'default_resolutions': config.resolutions}
+        for name, config in MODALITY_CONFIGS.items()
+    },
     'splice_site': {'apply_squashing': False, 'default_resolutions': (1,)},
     'splice_usage': {'apply_squashing': False, 'default_resolutions': (1,)},
     'splice_junctions': {'apply_squashing': False, 'default_resolutions': (1,)},
